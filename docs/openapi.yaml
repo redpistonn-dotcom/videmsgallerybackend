@@ -1,0 +1,1643 @@
+openapi: 3.0.3
+info:
+  title: Videm's Gallery API
+  version: 0.3.0
+  description: |
+    REST API for the Videm's Gallery storefront and admin dashboard.
+
+    * Public JSON uses **rupees** (numbers). The database stores paise; the conversion happens at the edge.
+    * **Prices are never trusted from the client.** Requests carry ids, finish names, combo picks and quantities only;
+      `/cart/quote` and `/orders` recompute everything on the server.
+    * Every error has the same shape: `{ "error": { "code", "message", "details?" } }` (no stack traces).
+    * Customer accounts (`/auth/*`, `/me/*`): short-lived access token + rotating refresh token, signed with a secret and audience of their own. A customer token is never valid on `/admin/*` and an admin token is never valid on `/me/*`. **Guest checkout keeps working without any login.**
+    * Admin endpoints need `Authorization: Bearer <jwt>` from `POST /admin/auth/login` or `/admin/auth/google`. Access JWTs last 15 minutes; the rotating refresh token is an HttpOnly 7-day `vg_admin_rt` cookie. Roles: `owner`, `admin`, `staff`.
+      Staff can read everything, update orders and adjust inventory; everything else that writes needs `admin` or `owner`.
+servers:
+  - url: http://localhost:4000/api
+tags:
+  - { name: Catalogue }
+  - { name: Cart & checkout }
+  - { name: Orders }
+  - { name: Payments & notifications }
+  - { name: Analytics ingestion }
+  - { name: Customer / Auth }
+  - { name: Customer / Account }
+  - { name: Admin / Auth }
+  - { name: Admin / Customers }
+  - { name: Admin / Catalogue }
+  - { name: Admin / Inventory }
+  - { name: Admin / Selling }
+  - { name: Admin / Orders }
+  - { name: Admin / Analytics }
+  - { name: Admin / Import }
+security: []
+
+paths:
+  /health:
+    get:
+      summary: Liveness + database check
+      responses:
+        '200': { description: ok, content: { application/json: { schema: { type: object, properties: { status: { type: string, example: ok }, db: { type: boolean }, uptime: { type: integer } } } } } }
+        '503': { description: Database unreachable }
+
+  # ------------------------------------------------------------------ catalogue
+  /categories:
+    get:
+      tags: [Catalogue]
+      summary: Active categories with product counts
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Category' } } } } } } }
+  /products:
+    get:
+      tags: [Catalogue]
+      summary: Search / filter / sort products
+      parameters:
+        - { name: category, in: query, schema: { type: string }, description: Category slug }
+        - { name: q, in: query, schema: { type: string, maxLength: 100 }, description: Full-text + ILIKE on name/material }
+        - { name: min, in: query, schema: { type: number }, description: Min price (rupees) }
+        - { name: max, in: query, schema: { type: number } }
+        - { name: inStock, in: query, schema: { type: boolean } }
+        - { name: sale, in: query, schema: { type: boolean }, description: Only products with MRP above price }
+        - { name: tag, in: query, schema: { type: string }, description: 'Merchandising tag (case-insensitive), e.g. New, Bestseller, Popular' }
+        - { name: ids, in: query, schema: { type: string }, description: 'Comma-separated product ids (max 60), e.g. to show a guest''s saved list kept in the browser' }
+        - { name: sort, in: query, schema: { type: string, enum: [pop, low, high, off], default: pop } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: limit, in: query, schema: { type: integer, default: 24, maximum: 60 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ProductPage' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+  /products/{slug}:
+    get:
+      tags: [Catalogue]
+      summary: Product detail with images, finishes, specs, related products and the combos it belongs to
+      parameters: [{ $ref: '#/components/parameters/Slug' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ProductDetail' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /combos:
+    get:
+      tags: [Catalogue]
+      summary: Active combos
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Combo' } } } } } } }
+  /combos/{slug}:
+    get:
+      tags: [Catalogue]
+      parameters: [{ $ref: '#/components/parameters/Slug' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Combo' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /combos/{slug}/quote:
+    post:
+      tags: [Catalogue]
+      summary: Price a combo with swaps (final = base + sum((chosen - default) x slot qty))
+      parameters: [{ $ref: '#/components/parameters/Slug' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { picks: { type: object, additionalProperties: { type: string, format: uuid }, description: 'slotId -> productId (omitted slots keep the default)' } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/ComboQuote' } } } }
+        '409': { description: A chosen option is out of stock (OUT_OF_STOCK), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: Unknown slot or ineligible option (INVALID_PICK), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  # ------------------------------------------------------------------ cart & checkout
+  /cart/quote:
+    post:
+      tags: [Cart & checkout]
+      summary: Single source of truth for prices (lines, coupon, delivery, total, stock problems)
+      description: |
+        Delivery zone precedence: a pincode mapped to a zone always wins; otherwise the client `zone` (`in`/`out`) is honoured
+        unless `settings.delivery.strictPincode` is true; an unmapped pincode with no `zone` is "outside"; nothing supplied = "within".
+        Outside the radius `shipping` is `null` (to be confirmed) and is not part of `total`.
+        A coupon that needs the customer (first order / per-customer limit) is applied tentatively when `phone` is missing
+        (`coupon.requiresPhoneCheck: true`) and verified for real when the order is placed.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/QuoteRequest' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Quote' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+  /coupons/validate:
+    post:
+      tags: [Cart & checkout]
+      summary: Check one coupon against a cart
+      requestBody:
+        required: true
+        content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/QuoteRequest' }, { type: object, required: [couponCode] }] } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/CouponResult' }, { type: object, properties: { subtotal: { type: number }, total: { type: number } } }] } } } }
+  /delivery/check:
+    get:
+      tags: [Cart & checkout]
+      parameters:
+        - { name: pincode, in: query, required: true, schema: { type: string, pattern: '^[1-9][0-9]{5}$' } }
+        - { name: subtotal, in: query, schema: { type: number }, description: Optional cart subtotal (rupees) to evaluate the free-delivery rule }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Delivery' } } } }
+  /cart/sync:
+    put:
+      tags: [Cart & checkout]
+      summary: Mirror a visitor's cart for abandoned-cart analytics (ids/qty only; subtotal re-priced by the server)
+      description: With a customer Bearer token the cart is also linked to the account (`GET /me/cart` returns it on another device). A Bearer that is present but invalid answers 401.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [visitorId, items], properties: { visitorId: { type: string }, items: { type: array, maxItems: 40, items: { $ref: '#/components/schemas/CartItem' } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { itemCount: { type: integer }, subtotal: { type: number } } } } } }
+
+  # ------------------------------------------------------------------ orders
+  /orders:
+    post:
+      tags: [Orders]
+      summary: Place an order (one transaction, server-priced, stock reserved, rate limited)
+      description: |
+        Re-quotes on the server, locks `inventory` rows `FOR UPDATE`, refuses if stock is insufficient (409), reserves stock,
+        upserts the customer by phone, creates the order + items (+ combo config snapshot) + history, records the coupon redemption and
+        marks the visitor's cart converted. Any price/total fields in the body are ignored. Orders start as `pending_payment`.
+
+        **Guest checkout needs no login**: send `customer` + `address`. With a customer Bearer token the order is linked to the account, `customer` and `address` may be
+        omitted (profile + `addressId` or the default saved address are used) and first-order / per-customer coupon rules are evaluated on the account as well as the phone.
+        A Bearer that is present but invalid answers 401 (never silently a guest order). `whatsappOptIn` records the checkout consent for WhatsApp order updates.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/OrderRequest' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/OrderCreated' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { description: 'INSUFFICIENT_STOCK (details lists productId, name, requested, available)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: CART_INVALID / COUPON_INVALID / NOT_SERVICEABLE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /orders/{orderNo}:
+    get:
+      tags: [Orders]
+      summary: Order status for the customer (phone must match, otherwise 404)
+      parameters:
+        - { name: orderNo, in: path, required: true, schema: { type: string, example: VG-20261129-AB3K } }
+        - { name: phone, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OrderView' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  # ------------------------------------------------------------------ payments & notifications
+  /payments/juspay/session:
+    post:
+      tags: [Payments & notifications]
+      summary: Create a Juspay HyperCheckout session for a pending_payment order -> payment page link
+      description: The phone must match the order (404 otherwise). An optional customer Bearer token of the order's owner sends Juspay customer_id (saved payment methods); guests send "". Redirect the shopper to paymentUrl.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [orderNo, phone], properties: { orderNo: { type: string }, phone: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { paymentUrl: { type: string, format: uri, description: 'Juspay payment_links.web' } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: ORDER_NOT_PAYABLE (already paid / not pending_payment), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '501': { description: NOT_CONFIGURED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: PAYMENT_PROVIDER_ERROR, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /payments/juspay/webhook:
+    post:
+      tags: [Payments & notifications]
+      summary: Juspay webhook (HTTP Basic auth = JUSPAY_WEBHOOK_USERNAME / JUSPAY_WEBHOOK_PASSWORD)
+      description: |
+        The body (`{ id, event_name, date_created, content: { order: { order_id, ... } } }`) only names the order: the status is always
+        re-fetched from the Juspay Order Status API. CHARGED with amount == order total (INR) confirms the order (payment success, order paid,
+        reservation converted to a sale, WhatsApp queued). Idempotent: duplicates answer already_paid. Unknown orders answer 200 unknown_order
+        (no retries); 502 when Juspay cannot be reached (Juspay retries).
+      requestBody: { required: true, content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: Processed, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, outcome: { type: string, enum: [confirmed, already_paid, paid_without_status_change, amount_mismatch, failed, refunded, pending, not_paid, unknown_order, ignored] } } } } } }
+        '401': { description: INVALID_WEBHOOK_AUTH, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '501': { description: NOT_CONFIGURED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '502': { description: PAYMENT_PROVIDER_ERROR, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /webhooks/twilio/status:
+    post:
+      tags: [Payments & notifications]
+      summary: Twilio message status callback (X-Twilio-Signature verified)
+      requestBody: { required: true, content: { application/x-www-form-urlencoded: { schema: { type: object, properties: { MessageSid: { type: string }, MessageStatus: { type: string }, ErrorCode: { type: string } } } } } }
+      responses:
+        '200': { description: OK }
+        '401': { description: INVALID_SIGNATURE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '501': { description: NOT_CONFIGURED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  # ------------------------------------------------------------------ analytics ingestion
+  /analytics/events:
+    post:
+      tags: [Analytics ingestion]
+      summary: Batched first-party events (rate limited). No PII accepted; IP is stored only as a salted hash.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [visitorId, events]
+              properties:
+                visitorId: { type: string, pattern: '^[A-Za-z0-9_-]{8,64}$' }
+                context: { type: object, properties: { referrer: { type: string }, utmSource: { type: string }, utmMedium: { type: string }, utmCampaign: { type: string }, landingPath: { type: string } } }
+                events:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [type]
+                    properties:
+                      type: { type: string, enum: [page_view, product_view, product_click, category_view, combo_view, search, add_to_cart, remove_from_cart, begin_checkout, coupon_applied, order_placed, wishlist_add] }
+                      productSlug: { type: string }
+                      categorySlug: { type: string }
+                      comboSlug: { type: string }
+                      path: { type: string, description: Query strings are stripped }
+                      props: { type: object, description: 'Max 10 primitive values; keys like phone/email/name are rejected' }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { type: object, properties: { accepted: { type: integer } } } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+
+  # ------------------------------------------------------------------ admin auth
+  /admin/auth/login:
+    post:
+      tags: [Admin / Auth]
+      summary: Log in (generic error for every failure; 5 failures lock the account for 15 minutes; rate limited)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expiresIn: { type: string }, admin: { $ref: '#/components/schemas/Admin' } } } } } }
+        '401': { description: INVALID_CREDENTIALS, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /admin/auth/google/config:
+    get:
+      tags: [Admin / Auth]
+      summary: Read public Google sign-in configuration
+      responses:
+        '200': { description: Configured flag and public OAuth client ID, content: { application/json: { schema: { type: object, required: [configured, clientId], properties: { configured: { type: boolean }, clientId: { type: string, nullable: true } } } } } }
+  /admin/auth/google:
+    post:
+      tags: [Admin / Auth]
+      summary: Sign in an existing active admin using a verified Google email (does not create accounts)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [credential], properties: { credential: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expiresIn: { type: string }, admin: { $ref: '#/components/schemas/Admin' } } } } } }
+        '401': { description: Invalid credential or no active matching staff account, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /admin/auth/refresh:
+    post:
+      tags: [Admin / Auth]
+      summary: Rotate the admin refresh cookie and issue a new 15-minute access token
+      description: |
+        Reads the single-use HttpOnly `vg_admin_rt` cookie and sets its rotated value as a cookie (7-day lifetime).
+        Replaying a rotated token revokes the whole admin session family. Requires `X-VG-Client: admin` and an allowed Origin when present.
+      parameters: [{ name: X-VG-Client, in: header, required: true, schema: { type: string, enum: [admin] } }]
+      requestBody: { content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { token: { type: string }, expiresIn: { type: string }, admin: { $ref: '#/components/schemas/Admin' } } } } } }
+        '401': { description: INVALID_REFRESH_TOKEN, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: CSRF_REJECTED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /admin/auth/logout:
+    post:
+      tags: [Admin / Auth]
+      summary: Revoke the admin refresh family and clear the cookie
+      description: Idempotent; requires `X-VG-Client: admin` and an allowed Origin when present. No access token is required.
+      parameters: [{ name: X-VG-Client, in: header, required: true, schema: { type: string, enum: [admin] } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } }
+        '403': { description: CSRF_REJECTED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/auth/me:
+    get:
+      tags: [Admin / Auth]
+      security: [{ bearer: [] }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { admin: { $ref: '#/components/schemas/Admin' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /admin/auth/change-password:
+    post:
+      tags: [Admin / Auth]
+      security: [{ bearer: [] }]
+      summary: Change password (min 12 chars). Returns a new session; all older sessions stop working.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [currentPassword, newPassword], properties: { currentPassword: { type: string }, newPassword: { type: string, minLength: 12 } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, token: { type: string }, expiresIn: { type: string }, admin: { $ref: '#/components/schemas/Admin' } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ------------------------------------------------------------------ admin catalogue
+  /admin/products:
+    get:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: List all products (any status)
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [draft, active, archived] } }
+        - { name: category, in: query, schema: { type: string } }
+        - { name: stock, in: query, schema: { type: string, enum: [in, low, out] }, description: Availability (on hand minus reserved) vs the low-stock threshold }
+        - { name: sort, in: query, schema: { type: string, enum: [newest, name, price_asc, price_desc, stock_asc], default: newest } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminProductPage' } } } } }
+    post:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Create a product (admin/owner). SKU and slug must be unique; mrp >= price; creates the inventory row.
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProductInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/AdminProduct' } } } }
+        '409': { description: Duplicate SKU or slug, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: INVALID_PRICE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/products/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminProduct' } } } }, '404': { $ref: '#/components/responses/NotFound' } }
+    put:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Partial update (archiving a product used by an active combo is refused with PRODUCT_IN_COMBO)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ProductInput' } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminProduct' } } } } }
+    delete:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Soft archive
+      responses: { '200': { description: Archived }, '409': { description: PRODUCT_IN_COMBO, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } } }
+  /admin/products/{id}/specs:
+    put:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [specs], properties: { specs: { type: object, additionalProperties: true } } } } } }
+      responses: { '200': { description: OK } }
+  /admin/products/{id}/images:
+    post:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Upload up to 10 images (multipart `images`, legacy single `file` still accepted). Sniffed, auto-rotated, metadata stripped, WebP 480/960/1600 (no upscaling).
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { multipart/form-data: { schema: { type: object, properties: { images: { type: array, maxItems: 10, items: { type: string, format: binary } }, file: { type: string, format: binary }, alt: { type: string }, primary: { type: string, enum: ['true', 'false'] } } } } } }
+      responses:
+        '201': { description: 'Admin product detail plus uploaded: [{ file, imageId }] and rejected: [{ file, code, reason }] (partial success). Image objects carry width, height, variants, srcset.', content: { application/json: { schema: { $ref: '#/components/schemas/AdminProduct' } } } }
+        '400': { description: 'FILE_REQUIRED, or nothing saved: INVALID_FILE_TYPE / INVALID_IMAGE / NO_VALID_IMAGES (details.rejected)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: Too large (UPLOAD_MAX_MB per file, 50 megapixels) }
+        '422': { description: IMAGE_LIMIT (20 per product) }
+  /admin/products/{id}/images/url:
+    post:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Attach an image by http(s) URL. The first image (or `primary:true`) becomes primary; there is always exactly one primary.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [url], properties: { url: { type: string, format: uri }, alt: { type: string }, primary: { type: boolean } } } } } }
+      responses: { '201': { description: Product with images } }
+  /admin/products/{id}/images/{imageId}:
+    parameters: [{ $ref: '#/components/parameters/Id' }, { name: imageId, in: path, required: true, schema: { type: string, format: uuid } }]
+    patch:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { alt: { type: string, nullable: true }, sortOrder: { type: integer }, primary: { type: boolean, enum: [true] } } } } } }
+      responses: { '200': { description: Product with images } }
+    delete:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Delete an image (the next one becomes primary if needed)
+      responses: { '200': { description: Product with images } }
+  /admin/products/{id}/finishes:
+    post:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FinishInput' } } } }
+      responses: { '201': { description: Product with finishes } }
+  /admin/products/{id}/finishes/{fid}:
+    parameters: [{ $ref: '#/components/parameters/Id' }, { name: fid, in: path, required: true, schema: { type: string, format: uuid } }]
+    put:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/FinishInput' } } } }
+      responses: { '200': { description: Product with finishes } }
+    delete:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: Product with finishes } }
+  /admin/categories:
+    get:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/AdminCategory' } } } } } } } }
+    post:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCategory' } } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCategory' } } } }, '409': { description: Duplicate slug } }
+  /admin/categories/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Update (a parent that would create a cycle gives 422 CATEGORY_CYCLE)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCategory' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Delete (409 CATEGORY_IN_USE while it has products or children)
+      responses: { '200': { description: OK } }
+  /admin/combos:
+    get:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/AdminCombo' } } } } } } } }
+    post:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Create a combo with slots and eligible options (default must be among the options; archived products are rejected)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ComboInput' } } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCombo' } } } }, '422': { description: INVALID_SLOTS / INVALID_PRICE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } } }
+  /admin/combos/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    get:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCombo' } } } } }
+    put:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Update (sending `slots` replaces all slots)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/ComboInput' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Admin / Catalogue]
+      security: [{ bearer: [] }]
+      summary: Archive
+      responses: { '200': { description: OK } }
+
+  # ------------------------------------------------------------------ admin inventory
+  /admin/inventory:
+    get:
+      tags: [Admin / Inventory]
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: low, in: query, schema: { type: boolean }, description: Only products at or below their low-stock threshold }
+        - { name: q, in: query, schema: { type: string } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/InventoryRow' } }, total: { type: integer }, page: { type: integer }, limit: { type: integer }, totalPages: { type: integer } } } } } } }
+  /admin/inventory/{productId}/adjust:
+    post:
+      tags: [Admin / Inventory]
+      security: [{ bearer: [] }]
+      summary: Adjust on-hand stock by `delta` or to `setTo` (exactly one), with a reason; writes an inventory movement. Staff allowed.
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [reason], properties: { delta: { type: integer }, setTo: { type: integer, minimum: 0 }, reason: { type: string, enum: [restock, adjustment, return] }, note: { type: string } } } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/InventoryRow' } } } }, '422': { description: NEGATIVE_STOCK / BELOW_RESERVED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } } }
+  /admin/inventory/{productId}/settings:
+    put:
+      tags: [Admin / Inventory]
+      security: [{ bearer: [] }]
+      summary: Set low-stock threshold / allow backorder
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { lowStockThreshold: { type: integer }, allowBackorder: { type: boolean } } } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/InventoryRow' } } } } }
+  /admin/inventory/{productId}/movements:
+    get:
+      tags: [Admin / Inventory]
+      security: [{ bearer: [] }]
+      summary: Stock ledger. reserve/release move reserved units; sale/return/restock/adjustment/import move on-hand units.
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }, { $ref: '#/components/parameters/Page' }, { $ref: '#/components/parameters/Limit' }]
+      responses: { '200': { description: OK } }
+
+  # ------------------------------------------------------------------ admin selling
+  /admin/coupons:
+    get:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/AdminCoupon' } } } } } } } }
+    post:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      summary: 'Create a coupon (amounts in rupees; `value` is a percent for percent coupons)'
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCoupon' } } } }
+      responses: { '201': { description: Created }, '409': { description: Duplicate code }, '422': { description: Invalid percent/dates } }
+  /admin/coupons/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCoupon' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      summary: Deactivate
+      responses: { '200': { description: OK } }
+  /admin/delivery/zones:
+    get:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Zone' } } } } } } } }
+    post:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Zone' } } } }
+      responses: { '201': { description: Created } }
+  /admin/delivery/zones/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    put:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/Zone' } } } }
+      responses: { '200': { description: OK } }
+    delete:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      summary: Deactivate
+      responses: { '200': { description: OK } }
+  /admin/delivery/zones/{id}/pincodes:
+    get:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/Id' }, { $ref: '#/components/parameters/Page' }]
+      responses: { '200': { description: OK } }
+  /admin/delivery/pincodes/bulk:
+    post:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      summary: Bulk map pincodes to a zone (up to 20,000; already-mapped pincodes are moved)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [zoneId, pincodes], properties: { zoneId: { type: string, format: uuid }, pincodes: { type: array, items: { type: string, pattern: '^[1-9][0-9]{5}$' } } } } } } }
+      responses: { '201': { description: Created, content: { application/json: { schema: { type: object, properties: { submitted: { type: integer }, unique: { type: integer }, added: { type: integer }, moved: { type: integer } } } } } } }
+  /admin/delivery/pincodes/{pincode}:
+    delete:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      parameters: [{ name: pincode, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: OK } }
+  /admin/settings:
+    get:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { settings: { type: object, additionalProperties: true } } } } } } }
+    put:
+      tags: [Admin / Selling]
+      security: [{ bearer: [] }]
+      summary: 'Upsert settings keys. Known key: `delivery` { radiusKm, strictPincode }'
+      description: "Phase 3 (BE-A): keys `store`, `home` and `invoice` are validated strictly (unknown fields rejected; phones normalised to 10 digits; https links only; e-mail lower-cased; state names canonical; GSTIN format, its state prefix and the state code must agree; GST rate in 0, 5, 12, 18, 28; invoice prefix 1-2 letters or digits). An invalid key answers 400 VALIDATION_ERROR with details[].path like settings.store.phone and nothing is saved. Other keys stay free-form JSON."
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [settings], properties: { settings: { type: object, additionalProperties: true } } } } } }
+      responses: { '200': { description: OK } }
+
+  # ------------------------------------------------------------------ admin orders
+  /admin/orders:
+    get:
+      tags: [Admin / Orders]
+      security: [{ bearer: [] }]
+      parameters:
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/OrderStatus' } }
+        - { name: payment, in: query, schema: { type: string, enum: [pending, paid, failed, refunded, partially_refunded] } }
+        - { name: from, in: query, schema: { type: string, format: date }, description: Inclusive, IST }
+        - { name: to, in: query, schema: { type: string, format: date }, description: Inclusive, IST }
+        - { name: phone, in: query, schema: { type: string }, description: Digits, suffix match }
+        - { name: q, in: query, schema: { type: string }, description: Order no, name or phone }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses: { '200': { description: OK } }
+  /admin/orders/{id}:
+    get:
+      tags: [Admin / Orders]
+      security: [{ bearer: [] }]
+      summary: Order detail (id = uuid or order number) with items, combo config, history, payments, notifications and `allowedNext`
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminOrder' } } } }, '404': { $ref: '#/components/responses/NotFound' } }
+  /admin/orders/{id}/status:
+    patch:
+      tags: [Admin / Orders]
+      security: [{ bearer: [] }]
+      summary: |
+        Change status. Allowed: pending_payment -> confirmed|cancelled; confirmed -> processing|cancelled; processing -> packed|cancelled;
+        packed -> out_for_delivery|cancelled; out_for_delivery -> delivered|cancelled; delivered -> refunded.
+        confirmed converts reserved stock to sold; cancelled releases the reservation (unpaid) or returns sold stock, and releases the coupon use;
+        delivered sets delivered_at. confirmed/out_for_delivery/delivered/cancelled queue a WhatsApp notification.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [status], properties: { status: { $ref: '#/components/schemas/OrderStatus' }, note: { type: string } } } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminOrder' } } } }, '409': { description: INVALID_TRANSITION, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } } }
+  /admin/orders/{id}/delivery:
+    patch:
+      tags: [Admin / Orders]
+      security: [{ bearer: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { deliveryDate: { type: string, format: date, nullable: true }, deliveryNote: { type: string, nullable: true } } } } } }
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminOrder' } } } } }
+  /admin/dashboard:
+    get:
+      tags: [Admin / Orders]
+      security: [{ bearer: [] }]
+      summary: Today's orders/revenue, pending orders, low-stock count, recent orders
+      responses: { '200': { description: OK, content: { application/json: { schema: { type: object, properties: { date: { type: string }, todayOrders: { type: integer }, todayRevenue: { type: number }, pendingOrders: { type: integer }, toFulfil: { type: integer }, outForDelivery: { type: integer }, lowStockCount: { type: integer }, recentOrders: { type: array, items: { type: object } } } } } } } }
+
+  # ------------------------------------------------------------------ admin analytics
+  /admin/analytics/overview:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      summary: 'Visitors, customers who ordered, visitors without an order, unfinished carts, orders, revenue (confirmed or later), AOV'
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses: { '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AnalyticsOverview' } } } } }
+  /admin/analytics/sales-over-time:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }, { name: granularity, in: query, schema: { type: string, enum: [day, week, month], default: day } }]
+      responses: { '200': { description: OK } }
+  /admin/analytics/top-products:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }, { name: by, in: query, schema: { type: string, enum: [views, clicks, adds, orders], default: views } }, { name: limit, in: query, schema: { type: integer, default: 10, maximum: 50 } }]
+      responses: { '200': { description: OK } }
+  /admin/analytics/top-categories:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses: { '200': { description: OK } }
+  /admin/analytics/coupons:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      summary: Uses, discount given and revenue per coupon
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses: { '200': { description: OK } }
+  /admin/analytics/funnel:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      summary: Distinct visitors per step (product view, add to cart, begin checkout, order placed)
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }]
+      responses: { '200': { description: OK } }
+
+  /admin/analytics/abandoned-carts:
+    get:
+      tags: [Admin / Analytics]
+      security: [{ bearer: [] }]
+      summary: Carts idle for over an hour with items (anonymous visitor id, item count, subtotal, last update)
+      parameters: [{ $ref: '#/components/parameters/From' }, { $ref: '#/components/parameters/To' }, { name: limit, in: query, schema: { type: integer, default: 50, maximum: 200 } }]
+      responses: { '200': { description: OK } }
+
+  # ------------------------------------------------------------------ admin import
+  /admin/import:
+    get:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      summary: Import history (latest 50 batches, newest first)
+      responses: { '200': { description: OK } }
+  /admin/import/template.csv:
+    get:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      parameters: [{ name: kind, in: query, schema: { type: string, enum: [products, stock, prices], default: products } }]
+      responses: { '200': { description: CSV template, content: { text/csv: { schema: { type: string } } } } }
+  /admin/import/columns:
+    get:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      summary: Documented columns per import kind
+      responses: { '200': { description: OK } }
+  /admin/import/{kind}/validate:
+    post:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      summary: Upload + validate a CSV (kind = products | stock | prices). Creates an import batch; nothing is changed yet.
+      description: |
+        Products columns: `sku,name,slug,category,price,mrp,material,description,tag,kind,tone,status,stock,low_stock_threshold,image_urls`.
+        `image_urls` is pipe-separated (first = primary, replaces existing images). Existing SKU = update (blank = keep), new SKU = create.
+        Up to 20,000 rows / 10 MB. Validation is set-based (no per-row DB round trips).
+      parameters: [{ name: kind, in: path, required: true, schema: { type: string, enum: [products, stock, prices] } }]
+      requestBody: { required: true, content: { multipart/form-data: { schema: { type: object, required: [file], properties: { file: { type: string, format: binary } } } } } }
+      responses:
+        '201': { description: Validated, content: { application/json: { schema: { $ref: '#/components/schemas/ImportValidation' } } } }
+        '400': { description: INVALID_CSV / FILE_REQUIRED / INVALID_FILE_TYPE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/import/{batchId}:
+    get:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses: { '200': { description: Batch status (validated | applied | failed) } }
+  /admin/import/{batchId}/apply:
+    post:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      summary: Apply all valid rows in ONE transaction (all-or-nothing; invalid rows are skipped unless requireClean=true)
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string, format: uuid } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { requireClean: { type: boolean, default: false } } } } } }
+      responses:
+        '200': { description: Applied, content: { application/json: { schema: { type: object, properties: { batchId: { type: string }, status: { type: string }, created: { type: integer }, updated: { type: integer }, imagesSet: { type: integer }, stockChanged: { type: integer }, skippedInvalidRows: { type: integer } } } } } }
+        '409': { description: BATCH_NOT_APPLICABLE / BATCH_HAS_ERRORS, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: IMPORT_FAILED (rolled back, nothing saved), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  # ------------------------------------------------------------------ storefront config
+  /settings/public:
+    get:
+      tags: [Catalogue]
+      summary: Store name, showroom, delivery radius and the charge / free-above / estimate of every active zone (replaces constants hard-coded in the browser)
+      description: "Phase 3 (BE-A): `store` holds the filled-in public fields of the store setting (name, tagline, phone, whatsapp, email, address { line1, line2, city, state, pincode }, mapUrl, hours, social { instagram, facebook, youtube, pinterest }); empty fields are left out. `home` is always present: { announcement: { text, href } or null (null unless active), offerChips: [{ code, title, note }], trust: [string] }. `showroom` only when set."
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { store: { type: object }, showroom: { nullable: true }, home: { type: object }, delivery: { type: object, properties: { radiusKm: { type: integer, nullable: true }, zones: { type: array, items: { type: object } } } } } } } } }
+
+  # ------------------------------------------------------------------ customer auth
+  /auth/register:
+    post:
+      tags: [Customer / Auth]
+      summary: Register with e-mail + password + name + phone (enumeration-safe)
+      description: |
+        **Always `202`** with the same body, whether the e-mail is new or already registered (an existing account is never touched and
+        the password of the request is discarded), so the endpoint cannot be used to discover accounts. Call `POST /auth/login` next.
+        Password policy: 10-128 characters, not a common password, not the e-mail / phone, at least two kinds of characters (`400 VALIDATION_ERROR`, details path `password`).
+        The phone is stored as an **unverified contact number**: it never grants access to earlier guest orders (see `POST /me/orders/claim`).
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/RegisterRequest' } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, message: { type: string } } } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/login:
+    post:
+      tags: [Customer / Auth]
+      summary: Log in with e-mail + password
+      description: Unknown e-mail, wrong password, locked (5 failures = 15 minutes) and deactivated accounts all answer the identical `401 INVALID_CREDENTIALS`.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email, password], properties: { email: { type: string }, password: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CustomerSession' } } } }
+        '401': { description: INVALID_CREDENTIALS, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/google/config:
+    get:
+      tags: [Customer / Auth]
+      summary: Read public Google sign-in configuration
+      responses:
+        '200': { description: configured flag and public OAuth client ID, content: { application/json: { schema: { type: object, required: [configured, clientId], properties: { configured: { type: boolean }, clientId: { type: string, nullable: true } } } } } }
+  /auth/google:
+    post:
+      tags: [Customer / Auth]
+      summary: Verify Google ID credential and create a customer session
+      description: |
+        The API verifies the signed ID token and its audience against `GOOGLE_CLIENT_ID`. A verified Google e-mail links to a matching
+        password account. A new customer receives `{ needsPhone: true }` until a valid mobile number is provided. Successful authentication
+        returns the normal `CustomerSession` and sets the HttpOnly refresh cookie. No Google token or client secret is stored.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [credential]
+              properties:
+                credential: { type: string, description: Google Identity Services ID credential }
+                phone: { type: string, example: '9876543210' }
+                whatsappOptIn: { type: boolean, default: false }
+      responses:
+        '200': { description: 'Session created or phone required for a new Google account', content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/CustomerSession' }, { type: object, required: [needsPhone], properties: { needsPhone: { type: boolean } } }] } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { description: Invalid credential or unavailable customer account, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: Google identity already linked to another account, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '501': { description: Google sign-in not configured, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503': { description: Google credential verification temporarily unavailable, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /auth/refresh:
+    post:
+      tags: [Customer / Auth]
+      summary: Rotate the refresh cookie (vg_rt) and get a new access token
+      description: |
+        The refresh token is single use. Presenting an **already used** token is treated as theft: the whole login (every token of the family,
+        including the access token) is revoked and the answer is `401 INVALID_REFRESH_TOKEN`. Unknown, expired and revoked tokens give the same answer.
+        Phase 3: the token is read from the HttpOnly cookie `vg_rt` (the body is ignored) and the rotated one is set as a cookie.
+        Requires header `X-VG-Client: web` and, when present, an allowed Origin (else `403 CSRF_REJECTED`).
+      parameters: [{ name: X-VG-Client, in: header, required: true, schema: { type: string, enum: [web] } }]
+      requestBody: { content: { application/json: { schema: { type: object } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CustomerTokens' } } } }
+        '401': { description: INVALID_REFRESH_TOKEN, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: CSRF_REJECTED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/logout:
+    post:
+      tags: [Customer / Auth]
+      summary: Revoke this login (idempotent). `all: true` signs out every device.
+      description: With the vg_rt cookie no access token is needed (it may have expired) and unknown tokens still answer 200. Without it, or with `all: true`, a valid access token is required. Always clears the cookie. Requires `X-VG-Client: web` (403 CSRF_REJECTED otherwise).
+      parameters: [{ name: X-VG-Client, in: header, required: true, schema: { type: string, enum: [web] } }]
+      requestBody: { content: { application/json: { schema: { type: object, properties: { all: { type: boolean } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/otp/request:
+    post:
+      tags: [Customer / Auth]
+      summary: Send a 6-digit code to a mobile number over WhatsApp
+      description: |
+        `purpose: login` (default) signs in, or signs up when the verified number has no account; `purpose: verify_phone` needs a customer Bearer token and proves
+        ownership of the number (required before `POST /me/orders/claim`). The code is valid for 5 minutes, only the newest code works, it is stored only as an HMAC and is
+        **never** in any response or log. `501 NOT_CONFIGURED` until Twilio WhatsApp is configured. Throttles: one code per number per 60 s, 5 per number per hour
+        (`429 OTP_THROTTLED`, details `retryAfterSeconds`), 20 requests per IP per hour (`429 RATE_LIMITED`).
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [phone], properties: { phone: { type: string, example: '9876543210' }, purpose: { type: string, enum: [login, verify_phone], default: login } } } } } }
+      responses:
+        '202': { description: Sent, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, expiresInSeconds: { type: integer }, resendAfterSeconds: { type: integer } } } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { description: OTP_THROTTLED or RATE_LIMITED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '501': { description: NOT_CONFIGURED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /auth/otp/verify:
+    post:
+      tags: [Customer / Auth]
+      summary: Verify the code (login -> session, verify_phone -> number marked verified)
+      description: Wrong, expired, used and burnt (5 wrong guesses) codes all answer `400 OTP_INVALID`. A number already verified by another account answers `409 PHONE_IN_USE`.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [phone, code], properties: { phone: { type: string }, code: { type: string, pattern: '^[0-9]{6}$' }, purpose: { type: string, enum: [login, verify_phone], default: login }, name: { type: string, description: 'Display name used only when the login creates a new account' } } } } } }
+      responses:
+        '200': { description: 'purpose login: CustomerSession + isNewAccount. purpose verify_phone: { verified: true, phone }', content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/CustomerSession' }, { type: object, properties: { verified: { type: boolean }, phone: { type: string } } }] } } } }
+        '400': { description: OTP_INVALID, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: PHONE_IN_USE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/password/forgot:
+    post:
+      tags: [Customer / Auth]
+      summary: Ask for a password-reset link (always 202, same answer for unknown e-mails)
+      description: The single-use token (30 minutes, stored hashed) goes only to the mail / WhatsApp sender. `501 NOT_CONFIGURED` until a provider is wired in.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email], properties: { email: { type: string } } } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, message: { type: string } } } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '501': { description: NOT_CONFIGURED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /auth/password/reset:
+    post:
+      tags: [Customer / Auth]
+      summary: Set a new password with the emailed token (single use; revokes every session; verifies the e-mail)
+      description: Invalid / used / expired token = `400 INVALID_RESET_TOKEN`. A weak password is `400 VALIDATION_ERROR` and does not consume the token.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [token, newPassword], properties: { token: { type: string }, newPassword: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { ok: { type: boolean } } } } } }
+        '400': { description: INVALID_RESET_TOKEN or VALIDATION_ERROR, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  # ------------------------------------------------------------------ the signed-in customer
+  /me:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Profile, which logins exist (and are verified) and consent flags
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CustomerProfile' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Update name, contact phone and consent. E-mail and verified phone are credentials and cannot be changed here.
+      requestBody: { required: true, content: { application/json: { schema: { type: object, properties: { name: { type: string }, phone: { type: string }, whatsappOptIn: { type: boolean }, marketingOptIn: { type: boolean } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CustomerProfile' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me/password:
+    post:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Change password (needs the current one; signs out every other device; returns fresh tokens for this one)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [currentPassword, newPassword], properties: { currentPassword: { type: string }, newPassword: { type: string } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/CustomerTokens' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me/addresses:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Saved addresses (default first)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Address' } } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Add an address (max 10; the first one becomes the default; `isDefault: true` moves the default)
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AddressInput' } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Address' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '409': { description: 'ADDRESS_LABEL_EXISTS (labels are unique per customer, case-insensitive)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422': { description: ADDRESS_LIMIT, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /me/addresses/{id}:
+    patch:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Edit an address (partial). Another customer's id answers 404.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/AddressInput' } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Address' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: DEFAULT_REQUIRED (set another address as default instead), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    delete:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Delete an address (deleting the default promotes the oldest remaining one)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '204': { description: Deleted }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /me/wishlist:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Wishlist with storefront-ready products (newest first; archived / hidden products are left out)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Wishlist' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me/wishlist/{productId}:
+    put:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Add a product (idempotent). Unknown / inactive product = 404. Max 200 products.
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: 'OK', content: { application/json: { schema: { type: object, properties: { productId: { type: string }, wishlisted: { type: boolean }, added: { type: boolean }, count: { type: integer } } } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Remove a product (idempotent)
+      parameters: [{ name: productId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { productId: { type: string }, wishlisted: { type: boolean }, removed: { type: boolean }, count: { type: integer } } } } } }
+  /me/wishlist/merge:
+    post:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Merge the product ids kept in the browser after login (unknown / archived ids ignored, duplicates merged)
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [productIds], properties: { productIds: { type: array, maxItems: 500, items: { type: string, format: uuid } } } } } } }
+      responses:
+        '200': { description: 'Counts plus the full wishlist', content: { application/json: { schema: { allOf: [{ $ref: '#/components/schemas/Wishlist' }, { type: object, properties: { added: { type: integer }, alreadySaved: { type: integer }, ignored: { type: integer }, overLimit: { type: integer } } }] } } } }
+  /me/orders:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: My orders (newest first, paged, optional status filter)
+      parameters:
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { name: status, in: query, schema: { $ref: '#/components/schemas/OrderStatus' } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/MyOrderRow' } }, page: { type: integer }, limit: { type: integer }, total: { type: integer }, totalPages: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me/orders/claim:
+    post:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: Attach earlier GUEST orders (same verified phone or verified e-mail) to this account
+      description: |
+        Needs a **verified** identity: `403 VERIFICATION_REQUIRED` until the number was verified with `POST /auth/otp/request` + `/auth/otp/verify` (`purpose: verify_phone`).
+        Only guest orders move; orders that belong to another account are never touched. Idempotent. `orderNo` limits the claim to one order.
+      requestBody: { content: { application/json: { schema: { type: object, properties: { orderNo: { type: string, example: VG-20261129-AB3K } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { claimed: { type: integer }, orderNos: { type: array, items: { type: string } } } } } } }
+        '403': { description: VERIFICATION_REQUIRED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /me/orders/{orderNo}:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: One of my orders (same shape as GET /orders/{orderNo}; 404 for anyone else's order)
+      parameters: [{ name: orderNo, in: path, required: true, schema: { type: string, example: VG-20261129-AB3K } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/OrderView' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /me/cart:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: The cart this customer last synced (ids / finish / picks / qty), to continue on another device. Price it with POST /cart/quote.
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/CartItem' } }, itemCount: { type: integer }, subtotal: { type: number }, updatedAt: { type: string, nullable: true } } } } } }
+
+  # ------------------------------------------------------------------ admin customers
+  /admin/customers:
+    get:
+      tags: [Admin / Customers]
+      security: [{ bearer: [] }]
+      summary: Customers (guests and registered) with order count and lifetime value
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: 'Name, phone or e-mail contains' }
+        - { name: type, in: query, schema: { type: string, enum: [all, registered, guest], default: all } }
+        - { name: status, in: query, schema: { type: string, enum: [guest, active, deactivated, anonymised] } }
+        - { name: sort, in: query, schema: { type: string, enum: [recent, orders, value, name], default: recent } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/AdminCustomer' } }, page: { type: integer }, limit: { type: integer }, total: { type: integer }, totalPages: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /admin/customers/{id}:
+    get:
+      tags: [Admin / Customers]
+      security: [{ bearer: [] }]
+      summary: Profile, addresses, orders, wishlist size, consent, logins (verified / locked), active sessions and recent security events. Never credentials.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCustomer' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Admin / Customers]
+      security: [{ bearer: [] }]
+      summary: Deactivate (`active: false`, revokes every session) or reactivate (`active: true`) a registered account. Owner / admin only; audit-logged.
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [active], properties: { active: { type: boolean }, reason: { type: string, maxLength: 200 } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCustomer' } } } }
+        '403': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: NOT_REGISTERED (guest checkout only) or CUSTOMER_ERASED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  # --- phase 3 BE-A ---
+  # Newsletter, verified-purchase reviews, GST invoices, admin customer erasure. Schemas: P3* at the end of components.schemas.
+  # Also BE-A: strict store / home / invoice settings (PUT /admin/settings), store / home on GET /settings/public, hsnCode / gstRate on ProductInput.
+  /newsletter:
+    post:
+      tags: [Newsletter]
+      summary: 'Subscribe (single opt-in, rate-limited). Same 202 for new, known and unsubscribed addresses (re-subscribes); never reveals whether an address is known.'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [email], properties: { email: { type: string, format: email, maxLength: 254 }, source: { type: string, enum: [footer, checkout, account] } } } } } }
+      responses:
+        '202': { description: Accepted, content: { application/json: { schema: { $ref: '#/components/schemas/P3Ok' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /newsletter/unsubscribe:
+    post:
+      tags: [Newsletter]
+      summary: 'Unsubscribe with the token from the mail link (storefront page /unsubscribe?token=). Idempotent; 200 for every well-formed token, known or not. Rate-limited.'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [token], properties: { token: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3Ok' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /products/{slug}/reviews:
+    get:
+      tags: [Reviews]
+      summary: 'Approved reviews of an active product, with the summary (average to 2 decimals; 0 when there are none)'
+      parameters:
+        - { $ref: '#/components/parameters/Slug' }
+        - { name: sort, in: query, schema: { type: string, enum: [recent, highest, lowest], default: recent } }
+        - { $ref: '#/components/parameters/Page' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 10 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  summary: { type: object, properties: { average: { type: number, example: 4.5 }, count: { type: integer }, histogram: { type: object, description: 'Keys "1" to "5"', additionalProperties: { type: integer } } } }
+                  items: { type: array, items: { $ref: '#/components/schemas/P3PublicReview' } }
+                  total: { type: integer }
+                  page: { type: integer }
+                  limit: { type: integer }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /reviews/featured:
+    get:
+      tags: [Reviews]
+      summary: 'Approved reviews with 4+ stars and 40+ characters of text on active products, newest first (home page)'
+      parameters: [{ name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 12, default: 6 } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/P3FeaturedReview' } } } } } } }
+  /orders/{orderNo}/invoice:
+    get:
+      tags: [Invoices]
+      summary: 'GST invoice for a guest: the phone must match the order (otherwise 404). Rate-limited.'
+      parameters:
+        - { name: orderNo, in: path, required: true, schema: { type: string, example: VG-20261129-AB3K } }
+        - { name: phone, in: query, required: true, schema: { type: string } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3InvoiceResponse' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'INVOICE_NOT_AVAILABLE (the order is not confirmed yet)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /me/reviews/eligible:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: 'Products I can review: in my delivered orders (product lines and combo pieces), active, not reviewed yet; latest delivery first'
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { type: object, properties: { productId: { type: string, format: uuid }, slug: { type: string }, name: { type: string }, orderNo: { type: string }, deliveredAt: { type: string, format: date-time } } } } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /me/reviews:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: My reviews with their moderation status, newest first
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/P3MyReview' } } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: 'Write a review (one per product). Needs a delivered order containing the product, alone or in a combo. Starts pending; public after approval. Rate-limited.'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [productId, rating, body], properties: { productId: { type: string, format: uuid }, rating: { type: integer, minimum: 1, maximum: 5 }, title: { type: string, maxLength: 80, description: 'Optional; empty = none' }, body: { type: string, minLength: 10, maxLength: 2000 } } } } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { type: object, properties: { review: { $ref: '#/components/schemas/P3MyReview' } } } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: 'NOT_ELIGIBLE (no delivered order with this product, or the product is not active)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: ALREADY_REVIEWED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /me/orders/{orderNo}/invoice:
+    get:
+      tags: [Customer / Account]
+      security: [{ customerBearer: [] }]
+      summary: "GST invoice of one of my orders (404 for anyone else's order)"
+      parameters: [{ name: orderNo, in: path, required: true, schema: { type: string, example: VG-20261129-AB3K } }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3InvoiceResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: INVOICE_NOT_AVAILABLE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/reviews:
+    get:
+      tags: [Admin / Reviews]
+      security: [{ bearer: [] }]
+      summary: 'Review moderation list (every role), newest first. `counts` applies the same q / productId filters but not status.'
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [pending, approved, rejected, all], default: all } }
+        - { name: q, in: query, schema: { type: string }, description: 'Title, text, author or product name contains' }
+        - { name: productId, in: query, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/P3AdminReview' } }, total: { type: integer }, page: { type: integer }, limit: { type: integer }, totalPages: { type: integer }, counts: { type: object, properties: { pending: { type: integer }, approved: { type: integer }, rejected: { type: integer } } } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /admin/reviews/{id}:
+    parameters: [{ $ref: '#/components/parameters/Id' }]
+    patch:
+      tags: [Admin / Reviews]
+      security: [{ bearer: [] }]
+      summary: 'Approve / reject (optional reason, cleared when not rejected) and set or clear the public shop reply (owner / admin; audit-logged). The product rating is recomputed from approved reviews.'
+      requestBody: { required: true, content: { application/json: { schema: { type: object, minProperties: 1, additionalProperties: false, properties: { status: { type: string, enum: [approved, rejected] }, rejectReason: { type: string, maxLength: 200, nullable: true }, reply: { type: string, maxLength: 1000, nullable: true } } } } } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3AdminReview' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: 'UNPROCESSABLE (a reject reason on a review that is not rejected)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    delete:
+      tags: [Admin / Reviews]
+      security: [{ bearer: [] }]
+      summary: Delete a review (owner / admin; audit-logged); the product rating is recomputed
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3Ok' } } } }
+        '403': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/newsletter:
+    get:
+      tags: [Admin / Newsletter]
+      security: [{ bearer: [] }]
+      summary: Newsletter subscribers (every role), newest first
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [subscribed, unsubscribed, all], default: all } }
+        - { name: q, in: query, schema: { type: string }, description: E-mail contains }
+        - { $ref: '#/components/parameters/Page' }
+        - { $ref: '#/components/parameters/Limit' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/P3Subscriber' } }, total: { type: integer }, page: { type: integer }, limit: { type: integer }, totalPages: { type: integer } } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /admin/newsletter/export.csv:
+    get:
+      tags: [Admin / Newsletter]
+      security: [{ bearer: [] }]
+      summary: "CSV of subscribed addresses (owner / admin; audit-logged with the row count). Columns email, source, subscribed_at, unsubscribe_url; cells starting with = + - @ tab or CR are prefixed with '. Fetch with the Authorization header and save the blob."
+      responses:
+        '200': { description: 'text/csv, attachment newsletter-subscribers-YYYY-MM-DD.csv, Cache-Control no-store', content: { text/csv: { schema: { type: string } } } }
+        '403': { $ref: '#/components/responses/Unauthorized' }
+  /admin/newsletter/{id}:
+    delete:
+      tags: [Admin / Newsletter]
+      security: [{ bearer: [] }]
+      summary: Erase one subscriber row (owner / admin; the audit entry keeps no copy of the address)
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3Ok' } } } }
+        '403': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /admin/orders/{id}/invoice:
+    get:
+      tags: [Admin / Orders]
+      security: [{ bearer: [] }]
+      summary: GST invoice of an order (every role). The number is issued in the transaction that first confirms the order.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string }, description: Order id (uuid) or order number }]
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/P3InvoiceResponse' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: INVOICE_NOT_AVAILABLE, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/customers/{id}/erase:
+    post:
+      tags: [Admin / Customers]
+      security: [{ bearer: [] }]
+      summary: 'Erase a customer (owner only; audit-logged without personal data). Runs fn_anonymise_customer: profile anonymised; logins, sessions, addresses and wishlist deleted; carts detached; reviews kept as "Anonymous"; newsletter rows for their addresses deleted; orders kept for accounting.'
+      parameters: [{ $ref: '#/components/parameters/Id' }]
+      requestBody: { required: true, content: { application/json: { schema: { type: object, required: [confirm], properties: { confirm: { type: string, enum: [ERASE] } } } } } }
+      responses:
+        '200': { description: The anonymised record, content: { application/json: { schema: { $ref: '#/components/schemas/AdminCustomer' } } } }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '403': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'OPEN_ORDERS (details.openOrders lists order numbers not delivered / cancelled / refunded) or CUSTOMER_ERASED', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  # --- phase 3 BE-B ---
+  /payments/juspay/return:
+    get:
+      tags: [Payments & notifications]
+      summary: Juspay return URL. Fetches the status server-side (query values are never trusted) and redirects to the storefront.
+      parameters: [{ name: order_id, in: query, required: true, schema: { type: string } }]
+      responses:
+        '302': { description: 'Location: {STOREFRONT_URL}/order/{orderNo}?payment=success|failed|pending (pending also when Juspay is unreachable)' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '501': { description: NOT_CONFIGURED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /admin/integrations/status:
+    get:
+      tags: [Admin / Settings]
+      security: [{ bearer: [] }]
+      summary: Which integrations are configured (booleans and public values only, every role)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, properties: {
+          payments: { type: object, properties: { provider: { type: string, enum: [juspay] }, configured: { type: boolean }, mode: { type: string, enum: [sandbox, live], nullable: true } } },
+          whatsapp: { type: object, properties: { configured: { type: boolean }, otpTemplate: { type: boolean }, orderTemplate: { type: boolean } } },
+          email: { type: object, properties: { configured: { type: boolean }, from: { type: string, nullable: true } } },
+          storage: { type: object, properties: { driver: { type: string, enum: [local, supabase] } } },
+          publicBaseUrl: { type: string, nullable: true } } } } } }
+  /admin/import/images:
+    post:
+      tags: [Admin / Import]
+      security: [{ bearer: [] }]
+      summary: 'ZIP of product photos named <SKU>.jpg, <SKU>-2.png, <SKU>_3.webp (any folder). Owner/admin. Images are appended; <SKU>.<ext> = position 1 becomes primary.'
+      parameters: [{ name: dryRun, in: query, schema: { type: boolean, default: true } }]
+      requestBody: { required: true, content: { multipart/form-data: { schema: { type: object, required: [archive], properties: { archive: { type: string, format: binary } } } } } }
+      responses:
+        '200': { description: Report, content: { application/json: { schema: { type: object, properties: {
+          dryRun: { type: boolean }, applied: { type: integer },
+          matched: { type: array, items: { type: object, properties: { file: { type: string }, sku: { type: string }, productId: { type: string }, productName: { type: string }, position: { type: integer } } } },
+          unmatched: { type: array, items: { type: string } },
+          rejected: { type: array, items: { type: object, properties: { file: { type: string }, reason: { type: string } } } } } } } } }
+        '400': { description: 'FILE_REQUIRED, INVALID_ARCHIVE, UNSAFE_ARCHIVE (".." or absolute entry names)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '413': { description: 'TOO_MANY_ENTRIES (> 500), ARCHIVE_TOO_LARGE (> 500 MB uncompressed); single entries > 15 MB are listed in rejected', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /sitemap.xml:
+    get:
+      tags: [Health]
+      summary: 'Served at the site root (not under /api): home, shop, categories, products, combos with lastmod'
+      responses: { '200': { description: XML sitemap } }
+  /robots.txt:
+    get:
+      tags: [Health]
+      summary: 'Served at the site root (not under /api): disallows /account, /checkout, /cart, /admin, /api and other private pages'
+      responses: { '200': { description: text/plain } }
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT, description: Admin JWT (15 minutes) from POST /admin/auth/login, /admin/auth/google or /admin/auth/refresh. Never valid on customer /me. }
+    customerBearer: { type: http, scheme: bearer, bearerFormat: JWT, description: Customer access token from POST /auth/login or /auth/otp/verify (own secret and audience). Never valid on /admin. }
+  parameters:
+    Slug: { name: slug, in: path, required: true, schema: { type: string } }
+    Id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    Page: { name: page, in: query, schema: { type: integer, minimum: 1, default: 1 } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 24 } }
+    From: { name: from, in: query, schema: { type: string, format: date }, description: 'Inclusive, IST; default = 30 days before `to`' }
+    To: { name: to, in: query, schema: { type: string, format: date }, description: 'Inclusive, IST; default = today' }
+  responses:
+    ValidationError: { description: 'VALIDATION_ERROR (details lists path, message)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    NotFound: { description: NOT_FOUND, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    Unauthorized: { description: UNAUTHORIZED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    RateLimited: { description: RATE_LIMITED, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+            details: { description: Optional structured details }
+    Admin: { type: object, properties: { id: { type: string }, email: { type: string }, name: { type: string }, role: { type: string, enum: [owner, admin, staff] } } }
+    Category: { type: object, properties: { id: { type: string }, slug: { type: string }, name: { type: string }, kind: { type: string }, tone: { type: string }, parent: { type: string, nullable: true }, productCount: { type: integer } } }
+    Product:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        category: { type: string, description: Category slug }
+        categoryName: { type: string }
+        kind: { type: string }
+        tone: { type: string }
+        price: { type: number, example: 38900 }
+        mrp: { type: number, example: 52900 }
+        material: { type: string }
+        rating: { type: number }
+        reviews: { type: integer }
+        tag: { type: string, nullable: true }
+        stock: { type: string, enum: [in, low, out] }
+        images: { type: array, items: { type: string } }
+        image: { type: string, nullable: true }
+    ProductPage: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Product' } }, page: { type: integer }, limit: { type: integer }, total: { type: integer }, totalPages: { type: integer } } }
+    ProductDetail:
+      allOf:
+        - { $ref: '#/components/schemas/Product' }
+        - type: object
+          properties:
+            description: { type: string, nullable: true }
+            specs: { type: object, additionalProperties: true }
+            finishes: { type: array, items: { type: object, properties: { name: { type: string }, tone: { type: string }, priceDelta: { type: number } } } }
+            related: { type: array, items: { $ref: '#/components/schemas/Product' } }
+            combos: { type: array, items: { type: object, properties: { slug: { type: string }, name: { type: string }, room: { type: string } } } }
+    Combo:
+      type: object
+      properties:
+        id: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        room: { type: string }
+        blurb: { type: string }
+        basePrice: { type: number }
+        mrp: { type: number }
+        available: { type: boolean }
+        slots: { type: array, items: { type: object, properties: { id: { type: string }, label: { type: string }, default: { type: string, description: product id }, qty: { type: integer }, options: { type: array, items: { type: string } } } } }
+        products: { type: array, items: { $ref: '#/components/schemas/Product' }, description: Every product referenced by a slot }
+    ComboQuote:
+      type: object
+      properties:
+        combo: { type: object }
+        originalPrice: { type: number }
+        lines: { type: array, items: { type: object, properties: { slotId: { type: string }, label: { type: string }, qty: { type: integer }, default: { type: object }, chosen: { type: object }, delta: { type: number }, changed: { type: boolean } } } }
+        delta: { type: number }
+        finalPrice: { type: number }
+        mrp: { type: number }
+        saving: { type: number }
+    CartItem:
+      type: object
+      required: [type, qty]
+      properties:
+        type: { type: string, enum: [product, combo] }
+        productId: { type: string, format: uuid }
+        comboSlug: { type: string }
+        finish: { type: string }
+        picks: { type: object, additionalProperties: { type: string, format: uuid } }
+        qty: { type: integer, minimum: 1, maximum: 20 }
+    QuoteRequest:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, maxItems: 40, items: { $ref: '#/components/schemas/CartItem' } }
+        couponCode: { type: string }
+        pincode: { type: string }
+        zone: { type: string, enum: ['in', 'out'] }
+        phone: { type: string, description: Lets first-order / per-customer coupons be verified }
+    CouponResult: { type: object, properties: { code: { type: string }, applied: { type: boolean }, discount: { type: number }, message: { type: string }, reason: { type: string, nullable: true, enum: [invalid, not_started, expired, usage_limit, min_subtotal, first_order_only, per_customer_limit, not_applicable] }, requiresPhoneCheck: { type: boolean } } }
+    Delivery:
+      type: object
+      properties:
+        zone: { type: string, enum: [within, outside] }
+        zoneName: { type: string }
+        zoneSource: { type: string, enum: [pincode, client, unmapped, default] }
+        serviceable: { type: boolean }
+        charge: { type: number, nullable: true, description: null = to be confirmed }
+        free: { type: boolean }
+        toBeConfirmed: { type: boolean }
+        freeAbove: { type: number, nullable: true }
+        message: { type: string, nullable: true }
+    Quote:
+      type: object
+      properties:
+        lines: { type: array, items: { type: object, properties: { type: { type: string }, name: { type: string }, qty: { type: integer }, unitPrice: { type: number }, lineTotal: { type: number }, finish: { type: string, nullable: true }, config: { type: array, items: { type: object } } } } }
+        subtotal: { type: number }
+        coupon: { allOf: [{ $ref: '#/components/schemas/CouponResult' }], nullable: true }
+        discount: { type: number }
+        delivery: { $ref: '#/components/schemas/Delivery' }
+        shipping: { type: number, nullable: true }
+        total: { type: number }
+        totalNote: { type: string, nullable: true }
+        problems: { type: array, items: { type: object, properties: { index: { type: integer }, code: { type: string }, message: { type: string } } } }
+        stockProblems: { type: array, items: { type: object, properties: { productId: { type: string }, name: { type: string }, requested: { type: integer }, available: { type: integer } } } }
+        ok: { type: boolean }
+    OrderRequest:
+      type: object
+      required: [items]
+      properties:
+        addressId: { type: string, format: uuid, description: 'Signed-in customers: a saved address (default address when both address and addressId are omitted)' }
+        whatsappOptIn: { type: boolean }
+        customer: { type: object, required: [name, phone], properties: { name: { type: string }, phone: { type: string, example: '98765 43210' }, email: { type: string } } }
+        address: { type: object, required: [line1, city, state, pincode], properties: { line1: { type: string }, line2: { type: string }, landmark: { type: string }, city: { type: string }, state: { type: string, description: Indian state/UT name }, pincode: { type: string }, location: { $ref: '#/components/schemas/DeliveryLocation' } } }
+        zone: { type: string, enum: ['in', 'out'] }
+        notes: { type: string }
+        items: { type: array, minItems: 1, items: { $ref: '#/components/schemas/CartItem' } }
+        couponCode: { type: string }
+        visitorId: { type: string }
+    OrderCreated: { type: object, properties: { orderNo: { type: string, example: VG-20261129-AB3K }, status: { type: string }, paymentStatus: { type: string }, placedAt: { type: string, format: date-time }, totals: { type: object, properties: { subtotal: { type: number }, discount: { type: number }, coupon: { type: string, nullable: true }, shipping: { type: number, nullable: true }, shippingToBeConfirmed: { type: boolean }, total: { type: number } } }, items: { type: array, items: { type: object } } } }
+    OrderView: { type: object, properties: { orderNo: { type: string }, status: { $ref: '#/components/schemas/OrderStatus' }, paymentStatus: { type: string }, invoiceNo: { type: string, nullable: true, description: 'GST invoice number; null until the order is first confirmed' }, deliveryDate: { type: string, nullable: true }, customer: { type: object }, address: { type: object, properties: { location: { $ref: '#/components/schemas/DeliveryLocation' } } }, totals: { type: object }, items: { type: array, items: { type: object } }, timeline: { type: array, items: { type: object, properties: { from: { type: string, nullable: true }, to: { type: string }, at: { type: string, format: date-time } } } } } }
+    OrderStatus: { type: string, enum: [pending_payment, confirmed, processing, packed, out_for_delivery, delivered, cancelled, refunded] }
+    AdminOrder: { type: object, properties: { id: { type: string }, orderNo: { type: string }, status: { $ref: '#/components/schemas/OrderStatus' }, allowedNext: { type: array, items: { type: string } }, customer: { type: object }, address: { type: object, properties: { location: { $ref: '#/components/schemas/DeliveryLocation' } } }, totals: { type: object }, items: { type: array, items: { type: object } }, history: { type: array, items: { type: object } }, payments: { type: array, items: { type: object } }, notifications: { type: array, items: { type: object } } } }
+    ProductInput:
+      type: object
+      required: [sku, name, categoryId, price, mrp]
+      properties:
+        sku: { type: string }
+        slug: { type: string }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        categoryId: { type: string, format: uuid }
+        material: { type: string, nullable: true }
+        kind: { type: string, nullable: true }
+        tone: { type: string, nullable: true, example: '#7B1E2E' }
+        price: { type: number }
+        mrp: { type: number }
+        tag: { type: string, nullable: true }
+        status: { type: string, enum: [draft, active, archived], default: draft }
+        specs: { type: object, additionalProperties: true }
+        stock: { type: integer, description: Initial on-hand quantity (create only) }
+        lowStockThreshold: { type: integer }
+        hsnCode: { type: string, nullable: true, pattern: '^[0-9]{4,8}$', description: 'Phase 3 (BE-A): HSN code printed on the GST invoice; null = invoice default' }
+        gstRate: { type: integer, nullable: true, enum: [0, 5, 12, 18, 28, null], description: 'Phase 3 (BE-A): GST % for the invoice; null = invoice default' }
+    AdminProduct: { allOf: [{ $ref: '#/components/schemas/ProductInput' }, { type: object, properties: { id: { type: string }, images: { type: array, items: { type: object, properties: { id: { type: string }, url: { type: string }, alt: { type: string }, sortOrder: { type: integer }, isPrimary: { type: boolean } } } }, finishes: { type: array, items: { type: object } }, stock: { type: object, properties: { onHand: { type: integer }, reserved: { type: integer }, available: { type: integer }, lowStockThreshold: { type: integer } } } } }] }
+    AdminProductPage: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/AdminProduct' } }, page: { type: integer }, limit: { type: integer }, total: { type: integer }, totalPages: { type: integer } } }
+    FinishInput: { type: object, required: [name], properties: { name: { type: string }, tone: { type: string, nullable: true }, priceDelta: { type: number, description: 'Rupees, may be negative' }, sortOrder: { type: integer }, isActive: { type: boolean } } }
+    AdminCategory: { type: object, required: [name], properties: { id: { type: string }, name: { type: string }, slug: { type: string }, parentId: { type: string, nullable: true }, description: { type: string, nullable: true }, kind: { type: string, nullable: true }, tone: { type: string, nullable: true }, imageUrl: { type: string, nullable: true }, sortOrder: { type: integer }, isActive: { type: boolean }, productCount: { type: integer } } }
+    ComboInput:
+      type: object
+      required: [name, basePrice, mrp, slots]
+      properties:
+        name: { type: string }
+        slug: { type: string }
+        room: { type: string }
+        blurb: { type: string }
+        imageUrl: { type: string }
+        basePrice: { type: number }
+        mrp: { type: number }
+        status: { type: string, enum: [draft, active, archived] }
+        slots: { type: array, minItems: 1, items: { type: object, required: [label, defaultProductId, options], properties: { label: { type: string }, defaultProductId: { type: string, format: uuid }, qty: { type: integer, default: 1 }, options: { type: array, items: { type: string, format: uuid } } } } }
+    AdminCombo: { allOf: [{ $ref: '#/components/schemas/ComboInput' }, { type: object, properties: { id: { type: string }, products: { type: array, items: { type: object } } } }] }
+    InventoryRow: { type: object, properties: { productId: { type: string }, sku: { type: string }, name: { type: string }, onHand: { type: integer }, reserved: { type: integer }, available: { type: integer }, lowStockThreshold: { type: integer }, allowBackorder: { type: boolean }, low: { type: boolean } } }
+    AdminCoupon:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string }
+        description: { type: string, nullable: true }
+        discountType: { type: string, enum: [percent, fixed] }
+        value: { type: number, description: 'Percent (1-100) or rupees' }
+        minSubtotal: { type: number }
+        maxDiscount: { type: number, nullable: true }
+        startsAt: { type: string, format: date-time, nullable: true }
+        endsAt: { type: string, format: date-time, nullable: true }
+        usageLimitTotal: { type: integer, nullable: true }
+        usageLimitPerCustomer: { type: integer, nullable: true }
+        firstOrderOnly: { type: boolean }
+        rules: { type: object, properties: { categories: { type: array, items: { type: string } }, products: { type: array, items: { type: string }, description: SKUs }, combos: { type: array, items: { type: string } }, excludeSale: { type: boolean } } }
+        usedCount: { type: integer }
+        isActive: { type: boolean }
+    Zone: { type: object, properties: { id: { type: string }, name: { type: string }, zoneType: { type: string, enum: [within, outside] }, radiusKm: { type: integer, nullable: true }, charge: { type: number }, freeAbove: { type: number, nullable: true }, estDaysMin: { type: integer, nullable: true }, estDaysMax: { type: integer, nullable: true }, isServiceable: { type: boolean }, notes: { type: string, nullable: true }, sortOrder: { type: integer }, isActive: { type: boolean }, pincodeCount: { type: integer } } }
+    AnalyticsOverview: { type: object, properties: { from: { type: string }, to: { type: string }, visitors: { type: integer }, customersWhoOrdered: { type: integer }, visitorsWithoutOrder: { type: integer }, unfinishedCarts: { type: object, properties: { count: { type: integer }, value: { type: number } } }, totalOrders: { type: integer }, revenue: { type: number }, pendingPaymentValue: { type: number }, averageOrderValue: { type: number, nullable: true } } }
+    ImportValidation: { type: object, properties: { batchId: { type: string }, kind: { type: string }, totalRows: { type: integer }, okRows: { type: integer }, errorRows: { type: integer }, errors: { type: array, maxItems: 200, items: { type: object, properties: { row: { type: integer, description: 1-based CSV line (header = 1) }, field: { type: string }, message: { type: string } } } }, errorsTruncated: { type: boolean } } }
+    RegisterRequest:
+      type: object
+      required: [name, email, phone, password]
+      properties:
+        name: { type: string, minLength: 2, maxLength: 100 }
+        email: { type: string, format: email }
+        phone: { type: string, example: '98765 43210' }
+        password: { type: string, minLength: 10, maxLength: 128 }
+        whatsappOptIn: { type: boolean, description: 'Order updates on WhatsApp (default true)' }
+        marketingOptIn: { type: boolean, description: 'Promotions (default false)' }
+    CustomerTokens:
+      type: object
+      properties:
+        accessToken: { type: string, description: 'JWT, 15 minutes. Send as Authorization: Bearer. The refresh token is only in the HttpOnly cookie vg_rt (Path=/api/auth, 7 days, SameSite=Strict, Secure in production)' }
+        tokenType: { type: string, example: Bearer }
+        expiresIn: { type: integer, example: 900, description: Access token lifetime in seconds }
+    CustomerSession:
+      allOf:
+        - { $ref: '#/components/schemas/CustomerTokens' }
+        - { type: object, properties: { customer: { $ref: '#/components/schemas/CustomerProfile' }, isNewAccount: { type: boolean, description: 'Only for OTP login' } } }
+    CustomerProfile:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string, nullable: true }
+        phone: { type: string, description: Contact number (not necessarily verified) }
+        status: { type: string, enum: [active, deactivated] }
+        registeredAt: { type: string, format: date-time }
+        login:
+          type: object
+          properties:
+            password: { type: boolean }
+            email: { type: object, nullable: true, properties: { address: { type: string }, verified: { type: boolean } } }
+            phone: { type: object, nullable: true, properties: { number: { type: string }, verified: { type: boolean } } }
+            google: { type: boolean, description: Whether a Google sign-in identity is linked }
+        consent: { type: object, properties: { whatsappOptIn: { type: boolean }, whatsappOptInAt: { type: string, nullable: true }, marketingOptIn: { type: boolean }, marketingOptInAt: { type: string, nullable: true } } }
+    Address:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        label: { type: string, example: Home }
+        name: { type: string, description: Receiver }
+        phone: { type: string }
+        line1: { type: string }
+        line2: { type: string, nullable: true }
+        landmark: { type: string, nullable: true }
+        city: { type: string }
+        state: { type: string }
+        pincode: { type: string }
+        location: { $ref: '#/components/schemas/DeliveryLocation' }
+        isDefault: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    AddressInput:
+      type: object
+      required: [name, phone, line1, city, state, pincode]
+      properties:
+        label: { type: string, maxLength: 40, default: Home }
+        name: { type: string }
+        phone: { type: string }
+        line1: { type: string, minLength: 5 }
+        line2: { type: string, nullable: true }
+        landmark: { type: string, nullable: true }
+        city: { type: string }
+        state: { type: string, description: One of the 32 states / UTs the checkout lists }
+        pincode: { type: string, pattern: '^[1-9][0-9]{5}$' }
+        location: { $ref: '#/components/schemas/DeliveryLocation' }
+        isDefault: { type: boolean }
+    DeliveryLocation:
+      type: object
+      nullable: true
+      description: Optional map pin, selected manually or through browser location after explicit permission; null when an address has no saved pin
+      required: [latitude, longitude]
+      properties:
+        latitude: { type: number, minimum: -90, maximum: 90 }
+        longitude: { type: number, minimum: -180, maximum: 180 }
+    Wishlist:
+      type: object
+      properties:
+        items: { type: array, items: { type: object, properties: { productId: { type: string }, addedAt: { type: string }, product: { $ref: '#/components/schemas/Product' } } } }
+        ids: { type: array, items: { type: string }, description: 'Product ids, newest first (what the heart icons need)' }
+        count: { type: integer, description: Visible products }
+        savedCount: { type: integer, description: Rows saved including hidden / archived products }
+    MyOrderRow: { type: object, properties: { orderNo: { type: string }, status: { $ref: '#/components/schemas/OrderStatus' }, paymentStatus: { type: string }, placedAt: { type: string }, deliveryDate: { type: string, nullable: true }, total: { type: number }, shippingToBeConfirmed: { type: boolean }, itemCount: { type: integer }, items: { type: array, items: { type: object, properties: { name: { type: string }, qty: { type: integer }, type: { type: string } } } } } }
+    AdminCustomer:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        phone: { type: string }
+        email: { type: string, nullable: true }
+        status: { type: string, enum: [guest, active, deactivated, anonymised] }
+        registered: { type: boolean }
+        registeredAt: { type: string, nullable: true }
+        lastLoginAt: { type: string, nullable: true }
+        createdAt: { type: string }
+        login: { type: object, properties: { password: { type: boolean }, google: { type: boolean }, emailVerified: { type: boolean }, phoneVerified: { type: boolean } } }
+        orders: { type: object, properties: { live: { type: integer }, sold: { type: integer }, cancelled: { type: integer }, lifetimeValue: { type: number }, averageOrderValue: { type: number, nullable: true }, firstOrderAt: { type: string, nullable: true }, lastOrderAt: { type: string, nullable: true } } }
+        addressCount: { type: integer }
+        wishlistSize: { type: integer }
+        consent: { type: object, properties: { whatsappOptIn: { type: boolean }, marketingOptIn: { type: boolean } } }
+        addresses: { type: array, description: 'Detail only', items: { $ref: '#/components/schemas/Address' } }
+        orderList: { type: array, description: 'Detail only: latest 50', items: { type: object } }
+        identities: { type: array, description: 'Detail only: kind, identifier, verified, locked', items: { type: object } }
+        activeSessions: { type: integer, description: Detail only }
+        recentSecurityEvents: { type: array, description: 'Detail only: event names and times', items: { type: object } }
+    # --- phase 3 BE-A ---
+    P3Ok: { type: object, properties: { ok: { type: boolean, example: true } } }
+    P3ReviewReply: { type: object, nullable: true, properties: { body: { type: string }, at: { type: string, format: date-time } } }
+    P3PublicReview: { type: object, properties: { id: { type: string, format: uuid }, rating: { type: integer, minimum: 1, maximum: 5 }, title: { type: string, nullable: true }, body: { type: string }, author: { type: string, example: 'Priya S.' }, verified: { type: boolean, description: 'Always true: only delivered buyers can review' }, createdAt: { type: string, format: date-time }, reply: { $ref: '#/components/schemas/P3ReviewReply' } } }
+    P3FeaturedReview: { type: object, properties: { id: { type: string, format: uuid }, rating: { type: integer }, title: { type: string, nullable: true }, body: { type: string }, author: { type: string }, createdAt: { type: string, format: date-time }, product: { type: object, properties: { name: { type: string }, slug: { type: string } } } } }
+    P3MyReview: { type: object, properties: { id: { type: string, format: uuid }, product: { type: object, properties: { name: { type: string }, slug: { type: string } } }, rating: { type: integer }, title: { type: string, nullable: true }, body: { type: string }, status: { type: string, enum: [pending, approved, rejected] }, createdAt: { type: string, format: date-time } } }
+    P3AdminReview:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        rating: { type: integer }
+        title: { type: string, nullable: true }
+        body: { type: string }
+        status: { type: string, enum: [pending, approved, rejected] }
+        author: { type: string, description: 'Published name ("First L."); "Anonymous" after the customer was erased' }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        product: { type: object, properties: { id: { type: string, format: uuid }, name: { type: string }, slug: { type: string } } }
+        customer: { type: object, nullable: true, description: 'null after the customer was erased', properties: { id: { type: string, format: uuid }, name: { type: string } } }
+        orderNo: { type: string, nullable: true, description: The delivered order that made the review eligible }
+        reply: { $ref: '#/components/schemas/P3ReviewReply' }
+        rejectReason: { type: string, nullable: true }
+    P3Subscriber: { type: object, properties: { id: { type: string, format: uuid }, email: { type: string }, status: { type: string, enum: [subscribed, unsubscribed] }, source: { type: string, nullable: true, enum: [footer, checkout, account, null] }, subscribedAt: { type: string, format: date-time }, unsubscribedAt: { type: string, format: date-time, nullable: true } } }
+    P3InvoiceLine: { type: object, properties: { description: { type: string, example: 'Aria 3 Seater Sofa (Walnut)' }, hsn: { type: string, example: '9401' }, qty: { type: integer }, unitPrice: { type: number, description: GST-inclusive unit price }, discount: { type: number, description: 'Share of the coupon discount (pro rata, to the paisa)' }, taxableValue: { type: number }, gstRate: { type: integer, enum: [0, 5, 12, 18, 28] }, cgst: { type: number }, sgst: { type: number }, igst: { type: number }, total: { type: number, description: 'qty x unitPrice - discount = taxableValue + taxes' } } }
+    P3InvoiceResponse:
+      type: object
+      properties:
+        invoice:
+          type: object
+          description: 'GST tax invoice. Prices are GST-inclusive; amounts in rupees, exact to the paisa (lines + shipping = totals.grandTotal = order total). Seller details and each line HSN / rate are frozen when the number is issued. Unknown seller or buyer state is treated as intra-state.'
+          properties:
+            number: { type: string, example: 'VG/2026-27/00001', description: 'Prefix / Indian financial year (April-March, India time) / gapless serial' }
+            date: { type: string, format: date, description: Issue date (India time) }
+            placeOfSupply: { type: string, example: 'Telangana (36)' }
+            taxType: { type: string, enum: [intra, inter], description: 'intra = CGST + SGST, inter = IGST' }
+            seller: { type: object, properties: { legalName: { type: string, nullable: true }, gstin: { type: string, nullable: true }, address: { type: string, nullable: true }, stateName: { type: string, nullable: true }, stateCode: { type: string, nullable: true } } }
+            buyer: { type: object, properties: { name: { type: string }, phone: { type: string }, email: { type: string, nullable: true }, address: { type: string, description: Multi-line }, stateName: { type: string }, stateCode: { type: string, nullable: true } } }
+            lines: { type: array, items: { $ref: '#/components/schemas/P3InvoiceLine' } }
+            shipping: { type: object, nullable: true, description: 'Delivery charge, taxed at the default rate; null when free', properties: { taxableValue: { type: number }, gstRate: { type: integer }, cgst: { type: number }, sgst: { type: number }, igst: { type: number }, total: { type: number } } }
+            totals: { type: object, properties: { taxableValue: { type: number }, cgst: { type: number }, sgst: { type: number }, igst: { type: number }, grandTotal: { type: number }, amountInWords: { type: string, example: 'Rupees Thirty-Eight Thousand Nine Hundred Ninety Only' } } }
+            orderNo: { type: string }
+            orderDate: { type: string, format: date }
+            paymentStatus: { type: string }
+            orderStatus: { $ref: '#/components/schemas/OrderStatus' }
+            notes: { type: string, example: "GST rates and HSN codes to be confirmed by the shop's accountant." }
+            footerNote: { type: string, nullable: true, description: From the invoice setting (current value) }

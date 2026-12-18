@@ -1,0 +1,47 @@
+{
+  "name": "videms-gallery-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Videm's Gallery - REST API (Express + PostgreSQL/Supabase or PGlite)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "db:migrate": "node scripts/migrate.js",
+    "db:seed": "node scripts/migrate.js --seed",
+    "db:check": "node scripts/check-schema.mjs",
+    "db:lint": "node scripts/lint-schema.mjs",
+    "db:perf": "node scripts/perf-sanity.mjs",
+    "db:gen-seed": "node scripts/gen-seed.mjs",
+    "admin:create": "node scripts/create-admin.js",
+    "mail:test": "node scripts/test-mail.mjs",
+    "dev": "node --watch src/server.js",
+    "dev:local": "node --watch src/server.js --pglite",
+    "start": "node src/server.js",
+    "test": "node --test --test-concurrency=1 \"tests/**/*.test.js\"",
+    "db:oversell": "node scripts/oversell-check.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "csv-parse": "^7.0.3",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "google-auth-library": "^11.4.0",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.3",
+    "pg": "^8.23.1",
+    "pino": "^10.4.0",
+    "sharp": "^0.35.6",
+    "yauzl": "^3.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "supertest": "^7.3.2"
+  }
+}
