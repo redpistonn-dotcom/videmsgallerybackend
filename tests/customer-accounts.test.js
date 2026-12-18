@@ -66,7 +66,9 @@ describe('registration and password login', () => {
     assert.deepEqual(b.body, a.body)
     assert.equal(emailCodes.length, codes + 1, 'only the new address was sent a code')
     assert.ok(emailNotices.some((n) => n.email === s.who.email))
-    assert.equal((await q(`select count(*)::int n from customer_email_signups where email = $1`, [s.who.email])).rows[0].n, 0)
+    // a throttle record exists (so registered and new addresses are throttled alike) but no code was mailed for it and it cannot be verified
+    const guess = await api().post('/api/auth/register/verify').set('X-VG-Client', 'web').send({ email: s.who.email, code: '000000' })
+    assert.equal(guess.status, 400)
     assert.equal((await q(`select count(*)::int n from customers where email = $1`, [s.who.email])).rows[0].n, before)
     // the attacker's password was NOT applied to the existing account
     assert.equal((await loginReq(api(), s.who)).status, 200)
@@ -168,7 +170,8 @@ describe('sign-up e-mail code', () => {
     assert.equal((await register(api(), { ...newIdentity('gf'), email })).status, 202)
     assert.equal(emailCodes.length, codes)
     assert.ok(emailNotices.some((n) => n.email === email))
-    assert.equal((await q(`select count(*)::int n from customer_email_signups where email = $1`, [email])).rows[0].n, 0)
+    const guess = await api().post('/api/auth/register/verify').set('X-VG-Client', 'web').send({ email, code: '000000' })
+    assert.equal(guess.status, 400, 'the throttle record of a registered address can never be verified')
   })
 
   test('an e-mail provider outage answers 502, keeps no pending sign-up, and the code never reaches the database or response', async () => {

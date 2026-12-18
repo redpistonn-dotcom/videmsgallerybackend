@@ -57,6 +57,7 @@ const schema = z.object({
   CUSTOMER_AUTH_RATE_MAX: z.coerce.number().int().min(1).default(30),
   OTP_RATE_MAX: z.coerce.number().int().min(1).default(20),
   // integrations (all optional; absent = feature reports NOT_CONFIGURED / stays queued)
+  PAYMENT_HOLD_MINUTES: z.coerce.number().int().min(5).max(1440).default(30), // unpaid orders release their stock after this
   PAYMENT_MODE: z.enum(['auto', 'mock', 'juspay']).default('auto'),
   JUSPAY_BASE_URL: z.string().trim().default('https://sandbox.juspay.in'), // https://api.juspay.in = live
   JUSPAY_MERCHANT_ID: optional,
@@ -218,5 +219,6 @@ export const config = {
   cloudinary: { cloudName: env.CLOUDINARY_CLOUD_NAME, apiKey: env.CLOUDINARY_API_KEY, apiSecret: env.CLOUDINARY_API_SECRET, folder: env.CLOUDINARY_FOLDER },
   supabase: { url: env.SUPABASE_URL?.replace(/\/$/, ''), serviceKey: env.SUPABASE_SERVICE_ROLE_KEY, bucket: env.SUPABASE_STORAGE_BUCKET },
   imageUrlCopy: env.IMAGE_URL_COPY,
+  paymentHoldMinutes: env.PAYMENT_HOLD_MINUTES,
   uploadMaxBytes: Math.round(env.UPLOAD_MAX_MB * 1024 * 1024),
 }

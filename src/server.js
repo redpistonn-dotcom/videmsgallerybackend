@@ -11,6 +11,8 @@ try {
   const db = await initDb()
   const app = createApp()
   const server = app.listen(config.port, () => logger.info({ port: server.address().port, env: config.env, db: db.driver }, 'API listening'))
+  const { startOrderExpiry } = await import('./services/orderExpiry.js')
+  startOrderExpiry() // cancel orders left unpaid for PAYMENT_HOLD_MINUTES and release their stock
   const shutdown = async () => {
     server.close(async () => { await close(); process.exit(0) })
     setTimeout(() => process.exit(1), 10_000).unref()

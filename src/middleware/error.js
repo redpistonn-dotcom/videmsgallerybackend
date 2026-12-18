@@ -25,7 +25,7 @@ export function errorHandler(err, req, res, _next) {
     status = 409; body = { code: 'REFERENCED', message: 'This record is referenced by other data' }
   } else if (err?.code === '23514' || err?.code === '23502') {
     status = 422; body = { code: 'CONSTRAINT_VIOLATION', message: 'The values violate a data rule' }
-  } else if (err?.code === '22P02' || err?.code === '22003') {
+  } else if (err?.code === '22P02' || err?.code === '22003' || err?.code === '22021') { // 22021: e.g. a NUL character in text
     status = 400; body = { code: 'BAD_REQUEST', message: 'Malformed value in request' }
   }
 

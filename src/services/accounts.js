@@ -167,10 +167,13 @@ async function emailHasAccount(q, email) {
 }
 
 // Stores a fresh code for the pending sign-up and e-mails it. `row` is the existing pending row (resend) or undefined (new / restarted).
-async function sendSignupCodeFor(email, ip, details) {
+// notice = true: the address already has an account. Same bookkeeping as a real code (so the throttle and the answers
+// are identical and nobody can tell which addresses are registered), but the mail is the "you already have an account"
+// notice and the stored hash is random, so no code exists that could verify it.
+async function sendSignupCodeFor(email, ip, details, { notice = false } = {}) {
   const sender = emailSender()
-  const code = newEmailCode()
-  const hash = emailOtpHash(email, code)
+  const code = notice ? null : newEmailCode()
+  const hash = notice ? crypto.randomBytes(32).toString('hex') : emailOtpHash(email, code)
   if (details) {
     await query(
       `insert into customer_email_signups (email, name, phone, password_hash, whatsapp_opt_in, whatsapp_opt_in_at, marketing_opt_in, marketing_opt_in_at, code_hash, max_attempts, expires_at, ip_hash)
@@ -193,7 +196,8 @@ async function sendSignupCodeFor(email, ip, details) {
   }
   await logEvent(query, null, 'otp_requested', ip, { purpose: 'signup_email' })
   try {
-    await sender.send({ email, code, ttlMinutes: Math.max(1, Math.round(config.customer.otpTtlSeconds / 60)) })
+    if (notice) await getSenders().emailOtp.notice({ email })
+    else await sender.send({ email, code, ttlMinutes: Math.max(1, Math.round(config.customer.otpTtlSeconds / 60)) })
   } catch (e) {
     await query(`delete from customer_email_signups where email = $1`, [email]) // a code nobody received must not count against the resend cap
     if (e instanceof AppError) throw e
@@ -216,13 +220,11 @@ export async function startSignup({ name, email, phone, password, whatsappOptIn,
   emailSender() // fail early (501) before any work when e-mail delivery is off
   const hash = await bcrypt.hash(password, config.bcryptCost) // the same work on every path
   await query(`delete from customer_email_signups where expires_at < now() - interval '1 day'`).catch(() => {})
-  if (await emailHasAccount(query, email)) {
-    await Promise.resolve(getSenders().emailOtp.notice({ email })).catch((e) => logger.warn({ code: e?.code }, 'account-exists e-mail failed'))
-    return signupResult()
-  }
+  const registered = await emailHasAccount(query, email)
   try {
     await checkSignupThrottle(email)
   } catch (e) {
+    if (registered) throw e // same 429 as for a new address; nothing else to keep
     // The person came back (changed a detail?) while the earlier code is still fresh: keep that code, but the details they typed last win.
     if (e?.code === 'OTP_THROTTLED' && e.details?.retryAfterSeconds < 3600) {
       await query(
@@ -232,14 +234,15 @@ export async function startSignup({ name, email, phone, password, whatsappOptIn,
     }
     throw e
   }
-  await sendSignupCodeFor(email, ip, { name, phone, hash, whatsappOptIn, marketingOptIn })
+  await sendSignupCodeFor(email, ip, { name, phone, hash, whatsappOptIn, marketingOptIn }, { notice: registered })
   return signupResult()
 }
 
 export async function resendSignupCode({ email }, ip) {
   emailSender()
   const row = await checkSignupThrottle(email)
-  if (row) await sendSignupCodeFor(email, ip, null) // unknown e-mail or no pending sign-up: the same quiet answer
+  // unknown e-mail or no pending sign-up: the same quiet answer; a registered address gets the notice again, never a code
+  if (row) await sendSignupCodeFor(email, ip, null, { notice: await emailHasAccount(query, email) })
   return signupResult()
 }
 
