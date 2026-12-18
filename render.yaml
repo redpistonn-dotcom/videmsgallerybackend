@@ -1,0 +1,58 @@
+# Render blueprint for the Videm's Gallery API (Express). The storefront and admin are deployed on Vercel and
+# forward /api/* here, so this service only serves the API. Migrations run automatically when the server starts.
+services:
+  - type: web
+    name: videmsgallery-backend
+    runtime: node
+    region: singapore
+    plan: free
+    branch: main
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "20"
+      # Render injects PORT. Requests arrive via Vercel (forwarding /api) and Render's proxy: two hops.
+      - key: TRUST_PROXY
+        value: "2"
+      # This service does not serve the built storefront/admin (they are on Vercel).
+      - key: STOREFRONT_DIST
+        value: "off"
+      - key: ADMIN_DIST
+        value: "off"
+      - key: CLOUDINARY_FOLDER
+        value: videms-gallery/products
+      # Public addresses (set in the dashboard once the Vercel domains are final)
+      - key: STOREFRONT_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ADMIN_ORIGINS
+        sync: false
+      # Secrets: set in the Render dashboard, never in git
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
