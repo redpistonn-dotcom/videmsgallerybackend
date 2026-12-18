@@ -95,7 +95,8 @@ export async function removeLocalImage(url) {
   const u = String(url || '')
   const local = u.startsWith('/uploads/') || (!!config.publicBaseUrl && u.startsWith(`${config.publicBaseUrl}/uploads/`))
   const m = /\/uploads\/([0-9a-f-]{36}(?:-\d{2,5})?\.(?:jpg|png|webp|gif))$/.exec(u)
-  if (local && m) await unlink(path.join(uploadDir, m[1])).catch(() => {})
+  const exact = m && (u === `/uploads/${m[1]}` || (!!config.publicBaseUrl && u === `${config.publicBaseUrl}/uploads/${m[1]}`)) // no /uploads/x/../ spellings
+  if (local && exact) await unlink(path.join(uploadDir, m[1])).catch(() => {})
 }
 
 /**

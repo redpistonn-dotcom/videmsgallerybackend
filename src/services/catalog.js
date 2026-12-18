@@ -143,7 +143,8 @@ export async function loadCombos(q, { slug, id, onlyActive = true } = {}) {
     ...c,
     slots: slots.filter((s) => s.combo_id === c.id).map((s) => ({
       ...s,
-      options: opts.filter((o) => o.slot_id === s.id).map((o) => o.product_id),
+      // the shop only offers products that are on sale; the admin (onlyActive false) sees every option
+      options: opts.filter((o) => o.slot_id === s.id).map((o) => o.product_id).filter((id) => !onlyActive || id === s.default_product_id || products.get(id)?.status === 'active'),
     })),
     products,
   }))

@@ -44,14 +44,16 @@ function safeLookup(hostname, options, cb) {
 }
 
 const fail = (msg) => new AppError(422, 'IMAGE_DOWNLOAD_FAILED', `Couldn't copy the image: ${msg}`)
+// refused for safety (not a network hiccup): such an address must never be stored as a photo either
+const refuse = (msg) => Object.assign(fail(msg), { unsafe: true })
 
 function checkUrl(raw) {
   let u
   try { u = new URL(raw) } catch { throw fail('the web address is not valid') }
-  if (!/^https?:$/.test(u.protocol)) throw fail('only http and https addresses work')
-  if (u.username || u.password) throw fail('addresses with a user name or password are not allowed')
-  if (u.port && u.port !== (u.protocol === 'https:' ? '443' : '80')) throw fail('only standard web ports are allowed')
-  if (net.isIP(u.hostname.replace(/^\[|\]$/g, '')) && isBlockedAddress(u.hostname.replace(/^\[|\]$/g, ''))) throw fail('that address is not on the public internet')
+  if (!/^https?:$/.test(u.protocol)) throw refuse('only http and https addresses work')
+  if (u.username || u.password) throw refuse('addresses with a user name or password are not allowed')
+  if (u.port && u.port !== (u.protocol === 'https:' ? '443' : '80')) throw refuse('only standard web ports are allowed')
+  if (net.isIP(u.hostname.replace(/^\[|\]$/g, '')) && isBlockedAddress(u.hostname.replace(/^\[|\]$/g, ''))) throw refuse('that address is not on the public internet')
   return u
 }
 
@@ -72,7 +74,7 @@ function getOnce(u, signal) {
       res.on('end', () => resolve({ body: Buffer.concat(chunks) }))
       res.on('error', () => reject(fail('the download was interrupted')))
     })
-    req.on('error', (e) => reject(e instanceof AppError ? e : fail(e.code === 'EBLOCKED' ? 'that address is not on the public internet' : e.name === 'AbortError' ? 'the other site took too long' : 'the other site could not be reached')))
+    req.on('error', (e) => reject(e instanceof AppError ? e : e.code === 'EBLOCKED' ? refuse('that address is not on the public internet') : fail(e.name === 'AbortError' ? 'the other site took too long' : 'the other site could not be reached')))
   })
 }
 

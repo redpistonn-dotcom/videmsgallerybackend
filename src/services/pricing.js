@@ -21,7 +21,7 @@ export function priceCombo(combo, picks = {}) {
     }
     const chosen = combo.products.get(chosenId)
     const def = combo.products.get(s.default_product_id)
-    if (!chosen || chosen.status === 'archived') throw unprocessable(`Option for "${s.label}" is no longer available`, undefined, 'INVALID_PICK')
+    if (!chosen || chosen.status !== 'active') throw unprocessable(`Option for "${s.label}" is no longer available`, undefined, 'INVALID_PICK')
     const delta = (Number(chosen.price_paise) - Number(def.price_paise)) * s.qty
     return {
       slotId: s.id, label: s.label, qty: s.qty,
@@ -151,6 +151,7 @@ export async function buildQuote(q, payload, { lock = false, strict = false, pho
         deltaP = Number(v.price_delta_paise)
       }
       const unit = Number(p.price_paise) + deltaP
+      if (unit < 0) { bad(index, 'INVALID_PRICE', `${p.name} in ${finish} cannot be sold at this price right now`); continue }
       need(p.id, p.name, it.qty)
       lines.push({
         index, type: 'product', productId: p.id, slug: p.slug, sku: p.sku, name: p.name, kind: p.kind, tone: p.tone,

@@ -359,23 +359,34 @@ productsRouter.delete('/:id/images/:imageId', validate({ params: z.object({ id: 
 })
 
 // ---------- finishes ----------
-const finishBody = z.object({ name: z.string().trim().min(1).max(60), tone: hex.nullable().optional(), priceDelta: z.number().min(-10_000_000).max(10_000_000).default(0), sortOrder: z.number().int().min(0).max(100).default(0), isActive: z.boolean().default(true) })
+const finishFields = { name: z.string().trim().min(1).max(60), tone: hex.nullable(), priceDelta: z.number().min(-10_000_000).max(10_000_000), sortOrder: z.number().int().min(0).max(100), isActive: z.boolean() }
+const finishBody = z.object({ ...finishFields, tone: finishFields.tone.optional(), priceDelta: finishFields.priceDelta.default(0), sortOrder: finishFields.sortOrder.default(0), isActive: finishFields.isActive.default(true) })
+// an update changes only what it sends (no defaults: a missing field is left as it is)
+const finishUpdate = z.object(Object.fromEntries(Object.entries(finishFields).map(([k, v]) => [k, v.optional()])))
+
+async function checkFinishPrice(q, productId, priceDelta) {
+  if (priceDelta === undefined || priceDelta >= 0) return
+  const p = (await q(`select price_paise from products where id = $1`, [productId])).rows[0]
+  if (p && Number(p.price_paise) + paise(priceDelta) < 0) throw unprocessable('The finish would make the price negative', [{ path: 'priceDelta', message: `At least -${rupees(p.price_paise)}` }], 'INVALID_PRICE')
+}
 
 productsRouter.post('/:id/finishes', validate({ params: idParam, body: finishBody }), async (req, res) => {
   const b = req.body
   await tx(async (q) => {
     if (!(await q(`select 1 from products where id = $1`, [req.params.id])).rows[0]) throw notFound('Product not found')
+    await checkFinishPrice(q, req.params.id, b.priceDelta)
     const f = (await q(`insert into product_variants (product_id, name, swatch_hex, price_delta_paise, sort_order, is_active) values ($1,$2,$3,$4,$5,$6) returning id`, [req.params.id, b.name, b.tone ?? null, paise(b.priceDelta), b.sortOrder, b.isActive])).rows[0]
     await audit(q, req, 'product.finish.add', 'product', req.params.id, { finishId: f.id, name: b.name })
   })
   res.status(201).json(await detail(query, req.params.id))
 })
 
-productsRouter.put('/:id/finishes/:fid', validate({ params: z.object({ id: uuid, fid: uuid }), body: finishBody.partial() }), async (req, res) => {
+productsRouter.put('/:id/finishes/:fid', validate({ params: z.object({ id: uuid, fid: uuid }), body: finishUpdate }), async (req, res) => {
   const b = req.body
   await tx(async (q) => {
     const f = (await q(`select id from product_variants where id = $1 and product_id = $2`, [req.params.fid, req.params.id])).rows[0]
     if (!f) throw notFound('Finish not found')
+    await checkFinishPrice(q, req.params.id, b.priceDelta)
     await updateRow(q, 'product_variants', f.id, [['name', b.name], ['swatch_hex', b.tone], ['price_delta_paise', b.priceDelta === undefined ? undefined : paise(b.priceDelta)], ['sort_order', b.sortOrder], ['is_active', b.isActive]])
     await audit(q, req, 'product.finish.update', 'product', req.params.id, { finishId: f.id, ...b })
   })

@@ -67,7 +67,8 @@ export const release = (q, m, o) => move(q, m, { ...o, reason: 'release', sign: 
 export const convertToSale = async (q, m, o) => {
   await move(q, m, {
     ...o, reason: 'sale', sign: -1,
-    set: 'qty_on_hand = i.qty_on_hand - v.n, qty_reserved = greatest(i.qty_reserved - v.n, 0)',
+    // greatest(...): with backorder allowed more units can be sold than are on hand; on-hand stops at 0 (restock adds the rest)
+    set: 'qty_on_hand = greatest(i.qty_on_hand - v.n, 0), qty_reserved = greatest(i.qty_reserved - v.n, 0)',
     vset: 'qty_on_hand = greatest(pv.qty_on_hand - x.n, 0), qty_reserved = greatest(pv.qty_reserved - x.n, 0)',
   })
 }

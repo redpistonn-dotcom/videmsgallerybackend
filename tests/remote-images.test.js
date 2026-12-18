@@ -85,3 +85,19 @@ describe('copying', () => {
 function rimgError() {
   return Object.assign(new Error('nope'), { status: 422, code: 'IMAGE_DOWNLOAD_FAILED' })
 }
+
+describe('unsafe addresses in a CSV', () => {
+  test('an internal address is dropped, never stored as the photo (B-259)', async () => {
+    rimg.setRemoteImageFetcher(async () => png())
+    const text = `sku,name,category,price,mrp,image_urls\nRI-UNSAFE,Unsafe test,sofas,100,120,http://169.254.169.254/latest/meta-data/x.jpg|https://cdn.example.com/ok.png\n`
+    const v = await t.request.post('/api/admin/import/products/validate').set(H).attach('file', Buffer.from(text), 'p.csv')
+    const a = await t.request.post(`/api/admin/import/${v.body.batchId}/apply`).set(H).send({})
+    assert.equal(a.status, 200)
+    assert.deepEqual([a.body.imagesCopied, a.body.imagesDropped, a.body.imagesLinked], [1, 1, 0])
+    const pid = (await t.db.query(`select id from products where sku = 'RI-UNSAFE'`)).rows[0].id
+    const imgs = (await t.request.get(`/api/admin/products/${pid}`).set(H)).body.images
+    assert.equal(imgs.length, 1)
+    assert.ok(!imgs.some((i) => i.url.includes('169.254')))
+    assert.ok(imgs[0].isPrimary)
+  })
+})

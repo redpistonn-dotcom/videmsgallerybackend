@@ -48,6 +48,8 @@ const toCoupon = (c) => ({
 
 function couponCols(b, type) {
   const t = b.discountType ?? type
+  if (b.discountType !== undefined && type !== undefined && b.discountType !== type && b.value === undefined) throw unprocessable('Send the value too when changing the discount type', [{ path: 'value', message: 'Required when the type changes' }])
+  if (b.value !== undefined && t === 'percent' && !Number.isInteger(b.value)) throw unprocessable('Percent must be a whole number', [{ path: 'value', message: 'Whole number 1-100' }])
   if (b.value !== undefined && t === 'percent' && (b.value > 100 || b.value < 1)) throw unprocessable('Percent must be between 1 and 100', [{ path: 'value', message: '1-100' }])
   if (b.startsAt && b.endsAt && new Date(b.endsAt) <= new Date(b.startsAt)) throw unprocessable('endsAt must be after startsAt', [{ path: 'endsAt', message: 'Must be after startsAt' }])
   return [

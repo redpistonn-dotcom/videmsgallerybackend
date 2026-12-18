@@ -83,8 +83,9 @@ export function validateRecords(kind, records, db) {
 
     const sku = r.sku || ''
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{1,39}$/.test(sku)) bad('sku', 'SKU is required (2-40 letters, digits, . _ -)')
-    else if (seenSku.has(sku)) bad('sku', `Duplicate SKU in file (first seen on row ${seenSku.get(sku)})`)
-    else seenSku.set(sku, row)
+    // stock files may list a SKU once per finish; everything else once per SKU
+    else if (seenSku.has(kind === 'stock' ? `${sku}|${String(r.finish || '').trim().toLowerCase()}` : sku)) bad('sku', `Duplicate ${kind === 'stock' && r.finish ? 'SKU and finish' : 'SKU'} in file (first seen on row ${seenSku.get(kind === 'stock' ? `${sku}|${String(r.finish || '').trim().toLowerCase()}` : sku)})`)
+    else seenSku.set(kind === 'stock' ? `${sku}|${String(r.finish || '').trim().toLowerCase()}` : sku, row)
     const ex = db.bySku.get(sku)
 
     let out = { sku }
@@ -208,7 +209,7 @@ export async function getBatch(id) {
 
 const col = (rows, f) => rows.map(f)
 
-async function applyProducts(q, rows, adminId, copies = new Map()) {
+async function applyProducts(q, rows, adminId, copies = new Map(), unsafe = new Set()) {
   const out = { created: 0, updated: 0, imagesSet: 0, stockChanged: 0 }
   const replaced = []
   const skus = rows.map((r) => r.sku)
@@ -250,10 +251,11 @@ async function applyProducts(q, rows, adminId, copies = new Map()) {
   out.stockChanged = await applyStock(q, updates.map((r) => ({ ...r, id: ids.get(r.sku) })), adminId)
 
   // image_urls replaces the product's images; the first URL becomes the primary image
-  const withImages = rows.filter((r) => r.images && r.images.length)
+  const withImages = rows.filter((r) => r.images && r.images.some((src) => !unsafe.has(src)))
   for (let i = 0; i < withImages.length; i += CHUNK) {
     const c = withImages.slice(i, i + CHUNK)
-    const flat = c.flatMap((r) => r.images.map((src, n) => ({ pid: ids.get(r.sku), img: copies.get(src) || { url: src }, n })))
+    const flat = c.flatMap((r) => r.images.filter((src) => !unsafe.has(src)).map((src, n) => ({ pid: ids.get(r.sku), img: copies.get(src) || { url: src }, n })))
+    if (!flat.length) continue // every address in these rows was refused: keep the current photos
     const gone = await q(`delete from product_images where product_id = any($1::uuid[]) returning url, variants`, [c.map((r) => ids.get(r.sku))])
     replaced.push(...gone.rows.flatMap(urlsOf))
     await q(
@@ -272,7 +274,8 @@ const COPY_LIMIT = 200 // photos copied per apply; any beyond are linked as-is
 async function copyBatchImages(rows) {
   const copies = new Map()
   const failed = []
-  if (!urlCopyEnabled()) return { copies, failed }
+  const unsafe = new Set() // refused for safety (internal address, odd port, credentials): never stored
+  if (!urlCopyEnabled()) return { copies, failed, unsafe }
   const urls = [...new Set(rows.flatMap((r) => r.images || []))]
   const todo = urls.slice(0, COPY_LIMIT)
   for (const url of urls.slice(COPY_LIMIT)) failed.push({ url, reason: `more than ${COPY_LIMIT} photos in one file; linked instead` })
@@ -280,11 +283,14 @@ async function copyBatchImages(rows) {
   const worker = async () => {
     while (next < todo.length) {
       const url = todo[next++]
-      try { copies.set(url, await copyRemoteImage(url)) } catch (e) { failed.push({ url, reason: e instanceof AppError ? e.message : 'could not be copied' }) }
+      try { copies.set(url, await copyRemoteImage(url)) } catch (e) {
+        if (e?.unsafe) unsafe.add(url)
+        failed.push({ url, reason: e instanceof AppError ? e.message : 'could not be copied', ...(e?.unsafe ? { dropped: true } : {}) })
+      }
     }
   }
   await Promise.all([worker(), worker(), worker()])
-  return { copies, failed }
+  return { copies, failed, unsafe }
 }
 
 // rows: [{ id, stock, threshold }] for products that already exist. Returns how many on-hand quantities changed.
@@ -298,7 +304,7 @@ async function applyStock(q, rows, adminId) {
       const delta = r.stock - v.qty_on_hand
       await q(`update product_variants set qty_on_hand = $2 where id = $1`, [r.finishId, r.stock])
       await q(`update inventory set qty_on_hand = qty_on_hand + $2 where product_id = $1`, [r.id, delta])
-      await q(`insert into inventory_movements (product_id, variant_id, delta, reason, admin_id, note) values ($1,$2,$3,'import',$4,'bulk import')`, [r.id, r.finishId, delta, adminId])
+      await q(`insert into inventory_movements (product_id, variant_id, delta, reason, admin_id, note) values ($1,$2,$3,$4,$5,'bulk import')`, [r.id, r.finishId, delta, delta > 0 ? 'import' : 'adjustment', adminId])
       changed++
     }
     if (r.threshold !== null) await q(`update inventory set low_stock_threshold = $2 where product_id = $1`, [r.id, r.threshold])
@@ -313,7 +319,7 @@ async function applyStock(q, rows, adminId) {
     await q(`select product_id from inventory where product_id = any($1::uuid[]) order by product_id for update`, [ids])
     const mv = await q(
       `insert into inventory_movements (product_id, delta, reason, admin_id, note)
-       select i.product_id, v.qty - i.qty_on_hand, 'import', $3::uuid, 'bulk import' from inventory i join unnest($1::uuid[], $2::int[]) as v(pid, qty) on v.pid = i.product_id
+       select i.product_id, v.qty - i.qty_on_hand, case when v.qty > i.qty_on_hand then 'import' else 'adjustment' end, $3::uuid, 'bulk import' from inventory i join unnest($1::uuid[], $2::int[]) as v(pid, qty) on v.pid = i.product_id
        where v.qty is not null and v.qty <> i.qty_on_hand returning 1`, [ids, qty, adminId])
     changed += mv.rowCount
     await q(
@@ -337,9 +343,10 @@ export async function applyBatch(batchId, { adminId, requireClean = false, audit
   // Photos are downloaded before the transaction (slow network work must not hold row locks); copies of a failed apply are removed again.
   let copies = new Map()
   let failed = []
+  let unsafe = new Set()
   let replaced = []
   const pre = (await query(`select kind, status, summary from import_batches where id = $1`, [batchId])).rows[0]
-  if (pre?.kind === 'products' && pre.status === 'validated') ({ copies, failed } = await copyBatchImages(pre.summary?.rows || []))
+  if (pre?.kind === 'products' && pre.status === 'validated') ({ copies, failed, unsafe } = await copyBatchImages(pre.summary?.rows || []))
   try {
     const out = await tx(async (q) => {
       const b = (await q(`select * from import_batches where id = $1 for update`, [batchId])).rows[0]
@@ -349,8 +356,8 @@ export async function applyBatch(batchId, { adminId, requireClean = false, audit
       const rows = b.summary?.rows || []
       let result
       if (b.kind === 'products') {
-        ;({ replaced, ...result } = await applyProducts(q, rows, adminId, copies))
-        if (copies.size || failed.length) Object.assign(result, { imagesCopied: copies.size, imagesLinked: failed.length, imageWarnings: failed.slice(0, 20) })
+        ;({ replaced, ...result } = await applyProducts(q, rows, adminId, copies, unsafe))
+        if (copies.size || failed.length) Object.assign(result, { imagesCopied: copies.size, imagesLinked: failed.length - unsafe.size, imagesDropped: unsafe.size, imageWarnings: failed.slice(0, 20) })
       }
       else if (b.kind === 'stock') {
         const idRows = (await q(`select id, sku from products where sku = any($1::text[])`, [rows.map((r) => r.sku)])).rows

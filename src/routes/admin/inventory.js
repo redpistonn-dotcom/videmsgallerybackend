@@ -5,6 +5,7 @@ import { conflict, notFound, unprocessable } from '../../lib/errors.js'
 import { like } from '../../lib/sql.js'
 import { boolQ, pagination, uuid, validate } from '../../lib/validate.js'
 import { audit } from '../../services/audit.js'
+import { ADMINS, requireRole } from '../../middleware/auth.js'
 
 export const inventoryRouter = Router()
 
@@ -85,7 +86,8 @@ inventoryRouter.post('/:productId/adjust', validate({ params: z.object({ product
 
 const settingsBody = z.object({ lowStockThreshold: z.number().int().min(0).max(10000).optional(), allowBackorder: z.boolean().optional(), stockByFinish: z.boolean().optional() })
 
-inventoryRouter.put('/:productId/settings', validate({ params: z.object({ productId: uuid }), body: settingsBody }), async (req, res) => {
+// staff may adjust quantities (POST /adjust); the stock rules (threshold, backorder, per-finish counting) need an admin
+inventoryRouter.put('/:productId/settings', requireRole(...ADMINS), validate({ params: z.object({ productId: uuid }), body: settingsBody }), async (req, res) => {
   const b = req.body
   const out = await tx(async (q) => {
     const r = (await q(`select i.*, p.stock_by_finish from inventory i join products p on p.id = i.product_id where i.product_id = $1 for update of i, p`, [req.params.productId])).rows[0]
